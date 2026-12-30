@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, Literal
 
 import clarabel as _clarabel_mod
 import numpy as np
@@ -14,6 +14,8 @@ from ..exceptions import SolverFailedError
 
 clarabel: Any = _clarabel_mod
 SQRT2 = math.sqrt(2.0)
+
+FeasibilityOutcome = Literal["feasible", "infeasible", "indeterminate"]
 
 
 def gen_monoms(nvars: int, max_deg: int) -> list[tuple[int, ...]]:
@@ -90,7 +92,7 @@ def build_localizing_svec_csc(
     return sp.csc_matrix((vals, (rows, cols)), shape=(n_tri, n_vars), dtype=np.float64)
 
 
-def solve_moment_sdp(
+def _run_clarabel_raw(
     q_obj: NDArray[np.float64],
     psd_blocks: list[tuple[int, sp.csc_matrix]],
     *,
@@ -98,9 +100,7 @@ def solve_moment_sdp(
     eq_b: NDArray[np.float64],
     nn_a: sp.csc_matrix | None = None,
     nn_b: NDArray[np.float64] | None = None,
-    allow_almost_solved: bool = True,
-) -> tuple[float, NDArray[np.float64], str]:
-    """Solve `min q_obj @ x` subject to eq_a @ x == eq_b, nn_a @ x <= nn_b, S_k @ x in PSD(d_k)."""
+) -> Any:
     n_vars = int(q_obj.size)
     a_parts: list[sp.csc_matrix] = [eq_a]
     b_parts: list[NDArray[np.float64]] = [eq_b]
@@ -112,7 +112,6 @@ def solve_moment_sdp(
         cones.append(clarabel.NonnegativeConeT(nn_a.shape[0]))
 
     for dim, s_mat in psd_blocks:
-        # s = S_k @ x in PSD(dim)  <=>  (-S_k) @ x + s = 0
         a_parts.append(-s_mat)
         b_parts.append(np.zeros(s_mat.shape[0], dtype=np.float64))
         cones.append(clarabel.PSDTriangleConeT(dim))
@@ -124,11 +123,124 @@ def solve_moment_sdp(
     settings = clarabel.DefaultSettings()
     settings.verbose = False
     solver = clarabel.DefaultSolver(p_mat, q_obj.astype(np.float64), a_mat, b_vec, cones, settings)
-    sol = solver.solve()
+    return solver.solve()
 
-    ok_statuses = {clarabel.SolverStatus.Solved}
-    if allow_almost_solved:
-        ok_statuses.add(clarabel.SolverStatus.AlmostSolved)
-    if sol.status not in ok_statuses:
-        raise SolverFailedError(f"Clarabel moment SDP failed with status={sol.status}")
-    return float(sol.obj_val), np.array(sol.x, dtype=np.float64), str(sol.status)
+
+def solve_moment_sdp(
+    q_obj: NDArray[np.float64],
+    psd_blocks: list[tuple[int, sp.csc_matrix]],
+    *,
+    eq_a: sp.csc_matrix,
+    eq_b: NDArray[np.float64],
+    nn_a: sp.csc_matrix | None = None,
+    nn_b: NDArray[np.float64] | None = None,
+    max_almost_resid: float = 5e-5,
+    max_almost_gap: float = 5e-4,
+) -> tuple[float, NDArray[np.float64], str]:
+    """Solve `min q_obj @ x` subject to eq_a @ x == eq_b, nn_a @ x <= nn_b, S_k @ x in PSD(d_k).
+
+    Accepts `Solved` unconditionally, and accepts `AlmostSolved` ONLY when Clarabel's actual
+    primal/dual residuals and duality gap meet tight quantitative thresholds.
+    """
+    sol = _run_clarabel_raw(q_obj, psd_blocks, eq_a=eq_a, eq_b=eq_b, nn_a=nn_a, nn_b=nn_b)
+    st = sol.status
+    obj = float(sol.obj_val)
+    if not math.isfinite(obj):
+        raise SolverFailedError(f"Clarabel returned non-finite objective {obj!r}")
+
+    if st == clarabel.SolverStatus.Solved:
+        return obj, np.array(sol.x, dtype=np.float64), str(st)
+
+    if st == clarabel.SolverStatus.AlmostSolved:
+        r_p = float(sol.r_prim)
+        r_d = float(sol.r_dual)
+        gap = abs(obj - float(sol.obj_val_dual))
+        if (
+            math.isfinite(r_p)
+            and math.isfinite(r_d)
+            and math.isfinite(gap)
+            and max(r_p, r_d) <= max_almost_resid
+            and gap <= max_almost_gap
+        ):
+            return obj, np.array(sol.x, dtype=np.float64), str(st)
+        raise SolverFailedError(
+            f"Clarabel AlmostSolved rejected due to large residuals "
+            f"(r_prim={r_p:.2e}, r_dual={r_d:.2e}, gap={gap:.2e})"
+        )
+
+    raise SolverFailedError(f"Clarabel moment SDP failed with status={st}")
+
+
+def _diag_svec_col(dim: int) -> sp.csc_matrix:
+    """Column vector svec(I_dim) for Slater-guaranteed min-slack feasibility SDP."""
+    rows = [k * (k + 1) // 2 + k for k in range(dim)]
+    vals = [1.0] * dim
+    return sp.csc_matrix(
+        (vals, (rows, [0] * dim)), shape=(dim * (dim + 1) // 2, 1), dtype=np.float64
+    )
+
+
+def check_moment_sdp_feasibility(
+    psd_blocks: list[tuple[int, sp.csc_matrix]],
+    *,
+    eq_a: sp.csc_matrix,
+    eq_b: NDArray[np.float64],
+    n_vars: int,
+    max_almost_resid: float = 5e-5,
+    max_almost_gap: float = 5e-4,
+    infeas_tol: float = 1e-5,
+    feas_tol: float = 1e-6,
+) -> tuple[FeasibilityOutcome, str]:
+    """Slater-guaranteed three-state feasibility check: min t s.t. L_k(y) + t*I >= 0, t >= -1.
+
+    Adding scalar shift `t` guarantees strict primal interior (Slater's condition) for both
+    feasible and infeasible tables, eliminating singular-pivot `NumericalError` at boundaries.
+    """
+    n_aug = n_vars + 1
+    zero_col = sp.csc_matrix((eq_a.shape[0], 1), dtype=np.float64)
+    eq_a_aug = sp.hstack([eq_a, zero_col], format="csc")
+    # Lower bound -t <= 1 => t >= -1 so primal is always bounded below
+    nn_a = sp.csc_matrix(([-1.0], ([0], [n_vars])), shape=(1, n_aug), dtype=np.float64)
+    nn_b = np.array([1.0], dtype=np.float64)
+    q_t = np.zeros(n_aug, dtype=np.float64)
+    q_t[n_vars] = 1.0
+
+    diag_cache: dict[int, sp.csc_matrix] = {}
+    aug_blocks: list[tuple[int, sp.csc_matrix]] = []
+    for dim, s_mat in psd_blocks:
+        d_col = diag_cache.get(dim)
+        if d_col is None:
+            d_col = _diag_svec_col(dim)
+            diag_cache[dim] = d_col
+        aug_blocks.append((dim, sp.hstack([s_mat, d_col], format="csc")))
+
+    sol = _run_clarabel_raw(q_t, aug_blocks, eq_a=eq_a_aug, eq_b=eq_b, nn_a=nn_a, nn_b=nn_b)
+    st = sol.status
+    t_prim = float(sol.obj_val)
+    t_dual = float(sol.obj_val_dual)
+    if not (math.isfinite(t_prim) and math.isfinite(t_dual)):
+        return "indeterminate", str(st)
+
+    accepted = False
+    if st == clarabel.SolverStatus.Solved:
+        accepted = True
+    elif st == clarabel.SolverStatus.AlmostSolved:
+        r_p = float(sol.r_prim)
+        r_d = float(sol.r_dual)
+        gap = abs(t_prim - t_dual)
+        if (
+            math.isfinite(r_p)
+            and math.isfinite(r_d)
+            and math.isfinite(gap)
+            and max(r_p, r_d) <= max_almost_resid
+            and gap <= max_almost_gap
+        ):
+            accepted = True
+
+    if not accepted:
+        return "indeterminate", str(st)
+    if t_dual > infeas_tol:
+        return "infeasible", f"{st}(t*={t_prim:.2e})"
+    if t_prim <= feas_tol:
+        return "feasible", f"{st}(t*={t_prim:.2e})"
+    return "indeterminate", f"{st}(ambiguous t*={t_prim:.2e})"

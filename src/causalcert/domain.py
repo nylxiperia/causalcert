@@ -18,7 +18,7 @@ BoundSense = Literal["min", "max"]
 
 
 def validate_gamma(gamma: float) -> float:
-    """Validate sensitivity parameter Gamma >= 1 (finite real)."""
+    """Validate sensitivity parameter Gamma >= 1 (finite real, non-bool)."""
     if isinstance(gamma, bool) or not isinstance(gamma, (int, float, np.floating, np.integer)):
         raise ContractError(f"gamma must be a real number, got {type(gamma).__name__}")
     val = float(gamma)
@@ -27,13 +27,32 @@ def validate_gamma(gamma: float) -> float:
     return val
 
 
+def validate_positive_int(val: Any, name: str, *, min_value: int = 1) -> int:
+    """Validate an exact non-boolean integer >= min_value."""
+    if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
+        raise ContractError(f"{name} must be an integer >= {min_value}, got {val!r}")
+    ival = int(val)
+    if ival < min_value:
+        raise ContractError(f"{name} must be >= {min_value}, got {ival}")
+    return ival
+
+
+def validate_finite_real(val: Any, name: str) -> float:
+    """Validate a finite non-boolean real scalar."""
+    if isinstance(val, bool) or not isinstance(val, (int, float, np.floating, np.integer)):
+        raise ContractError(f"{name} must be a finite real number, got {val!r}")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ContractError(f"{name} must be finite, got {val!r}")
+    return fval
+
+
 def validate_bounds(bounds: tuple[float, float]) -> tuple[float, float]:
     """Validate bounded outcome interval (low, high) with low < high."""
     if len(bounds) != 2:
         raise ContractError(f"bounds must be a (low, high) 2-tuple, got length {len(bounds)}")
-    lo, hi = float(bounds[0]), float(bounds[1])
-    if not (math.isfinite(lo) and math.isfinite(hi)):
-        raise ContractError(f"bounds must be finite numbers, got {bounds!r}")
+    lo = validate_finite_real(bounds[0], "bounds[0]")
+    hi = validate_finite_real(bounds[1], "bounds[1]")
     if lo >= hi:
         raise ContractError(f"bounds must satisfy low < high, got ({lo}, {hi})")
     return lo, hi
@@ -49,7 +68,6 @@ def shifted_chebyshev_matrix(max_deg: int) -> NDArray[np.float64]:
         mat[1, 0] = -1.0
         mat[1, 1] = 2.0
     for k in range(2, max_deg + 1):
-        # T_k(2y - 1) = 2(2y - 1) T_{k-1}(2y - 1) - T_{k-2}(2y - 1)
         mat[k, :k] -= 2.0 * mat[k - 1, :k]
         mat[k, 1 : k + 1] += 4.0 * mat[k - 1, :k]
         mat[k, : k - 1] -= mat[k - 2, : k - 1]
@@ -79,17 +97,22 @@ def affine_moments_to_unit(
     raw_moments: NDArray[np.float64],
     bounds: tuple[float, float],
 ) -> NDArray[np.float64]:
-    """Transform conditional raw moments E[Y^r] on [low, high] to E[((Y - low)/(high - low))^r] on [0, 1]."""
-    lo, hi = bounds
-    span = hi - lo
-    deg = len(raw_moments) - 1
+    """Transform conditional raw moments E[Y^r] on [low, high] to unit [0, 1] using exact Fractions.
+
+    Using exact Fraction arithmetic prevents catastrophic float64 cancellation when |low| >> high - low.
+    """
+    lo_r = Fraction(float(bounds[0]))
+    hi_r = Fraction(float(bounds[1]))
+    span_r = hi_r - lo_r
+    raw_r = [Fraction(float(v)) for v in raw_moments]
+    deg = len(raw_r) - 1
     out = np.zeros(deg + 1, dtype=np.float64)
     out[0] = 1.0
     for k in range(1, deg + 1):
-        acc = 0.0
+        acc = Fraction(0)
         for r in range(k + 1):
-            acc += math.comb(k, r) * ((-lo) ** (k - r)) * float(raw_moments[r])
-        out[k] = acc / (span**k)
+            acc += math.comb(k, r) * ((-lo_r) ** (k - r)) * raw_r[r]
+        out[k] = float(acc / (span_r**k))
     return out
 
 
@@ -147,15 +170,98 @@ def validate_hausdorff_moments(
             )
 
 
-def _as_clean_1d_float(arr: ArrayLike, name: str) -> NDArray[np.float64]:
-    a = np.asarray(arr, dtype=np.float64)
+def _as_readonly_1d_float(arr: ArrayLike, name: str) -> NDArray[np.float64]:
+    try:
+        a = np.asarray(arr, dtype=np.float64)
+    except Exception as exc:
+        raise ContractError(f"{name}: failed to convert to float array ({exc})") from exc
     if a.ndim != 1:
         raise ContractError(f"{name} must be a 1D array, got shape {a.shape}")
     if a.size == 0:
         raise ContractError(f"{name} must be non-empty")
     if not np.all(np.isfinite(a)):
         raise ContractError(f"{name} contains NaN or Inf values")
-    return np.array(a, dtype=np.float64, copy=True)
+    out = np.array(a, dtype=np.float64, copy=True)
+    out.setflags(write=False)
+    return out
+
+
+def _normalize_strata_array(raw: ArrayLike, expected_len: int, name: str) -> NDArray[Any]:
+    """Validate stratum labels without silent mixed-type coercion (e.g. int 1 vs str '1')."""
+    if isinstance(raw, np.ndarray):
+        if raw.ndim != 1:
+            raise ContractError(f"{name} must be 1D, got shape {raw.shape}")
+        items = raw.tolist()
+    else:
+        raw_any: Any = raw
+        try:
+            items = list(raw_any)
+        except TypeError as exc:
+            raise ContractError(f"{name} must be a 1D sequence") from exc
+    if len(items) != expected_len:
+        raise ContractError(f"{name} length {len(items)} does not match expected {expected_len}")
+
+    norm_types: set[type] = set()
+    for idx, v in enumerate(items):
+        if v is None or (isinstance(v, float) and not math.isfinite(v)):
+            raise ContractError(f"{name}[{idx}] contains missing or non-finite stratum label")
+        if isinstance(v, bool):
+            norm_types.add(bool)
+        elif isinstance(v, (int, np.integer)):
+            norm_types.add(int)
+        elif isinstance(v, (float, np.floating)):
+            norm_types.add(float)
+        elif isinstance(v, str):
+            norm_types.add(str)
+        else:
+            norm_types.add(type(v))
+
+    if len(norm_types) > 1:
+        names = sorted(t.__name__ for t in norm_types)
+        raise ContractError(
+            f"{name} contains mixed stratum label types {names}; convert labels to a single type first"
+        )
+    out = np.array(items, dtype=object)
+    out.setflags(write=False)
+    return out
+
+
+def _validate_binary_treatment_array(treatment: ArrayLike, expected_len: int) -> NDArray[np.bool_]:
+    """Validate binary treatment values without truncating fractional floats (e.g. 0.99)."""
+    if isinstance(treatment, np.ndarray):
+        if treatment.ndim != 1:
+            raise ContractError(f"treatment must be 1D, got shape {treatment.shape}")
+        items = treatment.tolist()
+    else:
+        treat_any: Any = treatment
+        try:
+            items = list(treat_any)
+        except TypeError as exc:
+            raise ContractError("treatment must be a 1D sequence") from exc
+    if len(items) != expected_len:
+        raise ContractError(
+            f"treatment length {len(items)} does not match outcome length {expected_len}"
+        )
+
+    mask = np.empty(expected_len, dtype=np.bool_)
+    for idx, v in enumerate(items):
+        if isinstance(v, (bool, np.bool_)):
+            mask[idx] = bool(v)
+        elif isinstance(v, (int, np.integer)):
+            iv = int(v)
+            if iv not in (0, 1):
+                raise ContractError(f"treatment[{idx}] must be 0 or 1, got {v!r}")
+            mask[idx] = iv == 1
+        elif isinstance(v, (float, np.floating)):
+            fv = float(v)
+            if not math.isfinite(fv) or fv not in (0.0, 1.0):
+                raise ContractError(f"treatment[{idx}] must be exact 0 or 1, got {v!r}")
+            mask[idx] = fv == 1.0
+        else:
+            raise ContractError(
+                f"treatment[{idx}] must be binary 0/1 or bool, got {type(v).__name__} ({v!r})"
+            )
+    return mask
 
 
 @dataclass(frozen=True)
@@ -173,8 +279,8 @@ class SampleData:
     strata1: NDArray[Any] | None = None
 
     def __post_init__(self) -> None:
-        y0 = _as_clean_1d_float(self.y0, "y0")
-        y1 = _as_clean_1d_float(self.y1, "y1")
+        y0 = _as_readonly_1d_float(self.y0, "y0")
+        y1 = _as_readonly_1d_float(self.y1, "y1")
         object.__setattr__(self, "y0", y0)
         object.__setattr__(self, "y1", y1)
 
@@ -195,15 +301,13 @@ class SampleData:
         if (self.strata0 is None) != (self.strata1 is None):
             raise ContractError("strata0 and strata1 must either both be provided or both be None")
         if self.strata0 is not None and self.strata1 is not None:
-            s0 = np.asarray(self.strata0)
-            s1 = np.asarray(self.strata1)
-            if s0.ndim != 1 or s0.shape[0] != y0.shape[0]:
+            s0 = _normalize_strata_array(self.strata0, int(y0.size), "strata0")
+            s1 = _normalize_strata_array(self.strata1, int(y1.size), "strata1")
+            t0 = type(s0[0])
+            t1 = type(s1[0])
+            if t0 is not t1:
                 raise ContractError(
-                    f"strata0 shape {s0.shape} does not match y0 length {y0.shape[0]}"
-                )
-            if s1.ndim != 1 or s1.shape[0] != y1.shape[0]:
-                raise ContractError(
-                    f"strata1 shape {s1.shape} does not match y1 length {y1.shape[0]}"
+                    f"strata0 ({t0.__name__}) and strata1 ({t1.__name__}) have incompatible label types"
                 )
             u0 = set(s0.tolist())
             u1 = set(s1.tolist())
@@ -236,16 +340,28 @@ class SampleData:
     def p1(self) -> float:
         return self.n1 / self.n
 
+    def _grouped_strata(self) -> list[tuple[Any, NDArray[np.float64], NDArray[np.float64]]]:
+        """Group stratum indices in O(n) rather than O(n * n_strata)."""
+        assert self.strata0 is not None and self.strata1 is not None
+        g0: dict[Any, list[int]] = {}
+        g1: dict[Any, list[int]] = {}
+        for idx, val in enumerate(self.strata0.tolist()):
+            g0.setdefault(val, []).append(idx)
+        for idx, val in enumerate(self.strata1.tolist()):
+            g1.setdefault(val, []).append(idx)
+        keys = sorted(g0.keys(), key=str)
+        return [(k, self.y0[g0[k]], self.y1[g1[k]]) for k in keys]
+
     @property
     def naive_ate(self) -> float:
         if self.strata0 is None or self.strata1 is None:
-            return float(np.mean(self.y1) - np.mean(self.y0))
+            shift = min(float(np.min(self.y0)), float(np.min(self.y1)))
+            return float(np.mean(self.y1 - shift) - np.mean(self.y0 - shift))
         total = 0.0
-        for s_val in np.unique(self.strata0):
-            m0 = self.y0[self.strata0 == s_val]
-            m1 = self.y1[self.strata1 == s_val]
+        for _k, m0, m1 in self._grouped_strata():
             w = (m0.size + m1.size) / self.n
-            total += w * (float(np.mean(m1)) - float(np.mean(m0)))
+            shift = min(float(np.min(m0)), float(np.min(m1)))
+            total += w * (float(np.mean(m1 - shift)) - float(np.mean(m0 - shift)))
         return total
 
     @property
@@ -253,20 +369,17 @@ class SampleData:
         if self.bounds is None:
             return None
         lo, hi = self.bounds
+        span = hi - lo
         if self.strata0 is None or self.strata1 is None:
-            e1_lo = self.p1 * float(np.mean(self.y1)) + self.p0 * lo
-            e1_hi = self.p1 * float(np.mean(self.y1)) + self.p0 * hi
-            e0_lo = self.p0 * float(np.mean(self.y0)) + self.p1 * lo
-            e0_hi = self.p0 * float(np.mean(self.y0)) + self.p1 * hi
-            return (e1_lo - e0_hi, e1_hi - e0_lo)
+            u0_bar = float(np.mean((self.y0 - lo) / span))
+            u1_bar = float(np.mean((self.y1 - lo) / span))
+            lo_u = self.p1 * u1_bar - (self.p0 * u0_bar + self.p1)
+            hi_u = (self.p1 * u1_bar + self.p0) - self.p0 * u0_bar
+            return (span * lo_u, span * hi_u)
         b_lo = 0.0
         b_hi = 0.0
-        for s_val in np.unique(self.strata0):
-            sub = SampleData(
-                y0=self.y0[self.strata0 == s_val],
-                y1=self.y1[self.strata1 == s_val],
-                bounds=self.bounds,
-            )
+        for _k, m0, m1 in self._grouped_strata():
+            sub = SampleData(y0=m0, y1=m1, bounds=self.bounds)
             w = sub.n / self.n
             mb = sub.manski_bounds
             assert mb is not None
@@ -288,8 +401,12 @@ class SampleData:
             y0=np.asarray(y0, dtype=np.float64),
             y1=np.asarray(y1, dtype=np.float64),
             bounds=bounds,
-            strata0=None if strata0 is None else np.asarray(strata0),
-            strata1=None if strata1 is None else np.asarray(strata1),
+            strata0=None
+            if strata0 is None
+            else _normalize_strata_array(strata0, len(np.asarray(y0)), "strata0"),
+            strata1=None
+            if strata1 is None
+            else _normalize_strata_array(strata1, len(np.asarray(y1)), "strata1"),
         )
 
     @classmethod
@@ -301,29 +418,15 @@ class SampleData:
         bounds: tuple[float, float] | None = None,
         strata: ArrayLike | None = None,
     ) -> SampleData:
-        t = np.asarray(treatment)
-        y = _as_clean_1d_float(outcome, "outcome")
-        if t.ndim != 1 or t.shape[0] != y.shape[0]:
-            raise ContractError(
-                f"treatment shape {t.shape} does not match outcome length {y.shape[0]}"
-            )
-        uniq = set(np.unique(t).tolist())
-        if not uniq.issubset({0, 1}):
-            raise ContractError(
-                f"treatment must contain only binary values 0/1, got {sorted(uniq, key=str)}"
-            )
-        mask1 = t.astype(bool)
+        y = _as_readonly_1d_float(outcome, "outcome")
+        mask1 = _validate_binary_treatment_array(treatment, int(y.size))
         mask0 = ~mask1
         if not np.any(mask0) or not np.any(mask1):
             raise ContractError("Both treatment=0 and treatment=1 arms must be non-empty")
         s0 = None
         s1 = None
         if strata is not None:
-            st = np.asarray(strata)
-            if st.ndim != 1 or st.shape[0] != y.shape[0]:
-                raise ContractError(
-                    f"strata shape {st.shape} does not match outcome length {y.shape[0]}"
-                )
+            st = _normalize_strata_array(strata, int(y.size), "strata")
             s0 = st[mask0]
             s1 = st[mask1]
         return cls(y0=y[mask0], y1=y[mask1], bounds=bounds, strata0=s0, strata1=s1)
@@ -355,23 +458,25 @@ class SampleData:
         )
 
     def to_moment_summary(self, degree: int = 4) -> MomentSummary:
-        """Convert bounded SampleData into a MomentSummary of the requested degree."""
+        """Convert bounded SampleData into a MomentSummary by normalizing to [0, 1] before powers."""
         if self.bounds is None:
             raise ContractError(
                 "to_moment_summary requires explicit bounds=(low, high) on SampleData"
             )
         if self.strata0 is not None:
             raise ContractError("to_moment_summary is only defined for unstratified SampleData")
-        if degree < 1:
-            raise ContractError(f"degree must be >= 1, got {degree}")
-        m0 = np.array([float(np.mean(self.y0**r)) for r in range(degree + 1)], dtype=np.float64)
-        m1 = np.array([float(np.mean(self.y1**r)) for r in range(degree + 1)], dtype=np.float64)
-        return MomentSummary.from_raw_moments(
-            p0=self.p0,
-            p1=self.p1,
-            m0=m0,
-            m1=m1,
-            bounds=self.bounds,
+        deg = validate_positive_int(degree, "degree", min_value=1)
+        lo, hi = self.bounds
+        span = hi - lo
+        # Normalize to [0, 1] BEFORE exponentiation to prevent catastrophic cancellation!
+        u0_samp = np.clip((self.y0 - lo) / span, 0.0, 1.0)
+        u1_samp = np.clip((self.y1 - lo) / span, 0.0, 1.0)
+        u0 = np.array([float(np.mean(u0_samp**r)) for r in range(deg + 1)], dtype=np.float64)
+        u1 = np.array([float(np.mean(u1_samp**r)) for r in range(deg + 1)], dtype=np.float64)
+        u0[0] = 1.0
+        u1[0] = 1.0
+        return MomentSummary._from_unit_moments(
+            p0=self.p0, p1=self.p1, u0=u0, u1=u1, bounds=self.bounds
         )
 
 
@@ -396,6 +501,52 @@ class MomentSummary:
     m1_cheb_lo: NDArray[np.float64] | None = None
     m1_cheb_hi: NDArray[np.float64] | None = None
 
+    def __post_init__(self) -> None:
+        p0_v, p1_v = _resolve_masses(p0=self.p0, p1=self.p1, n0=None, n1=None)
+        lo, hi = validate_bounds(self.bounds)
+        u0 = _as_readonly_1d_float(self.m0_unit, "m0_unit")
+        u1 = _as_readonly_1d_float(self.m1_unit, "m1_unit")
+        c0 = _as_readonly_1d_float(self.m0_cheb, "m0_cheb")
+        c1 = _as_readonly_1d_float(self.m1_cheb, "m1_cheb")
+        if not (u0.size == u1.size == c0.size == c1.size) or u0.size < 2:
+            raise ContractError("Moment arrays must all have equal length >= 2")
+        if abs(float(c0[0]) - p0_v) > 1e-8 or abs(float(c1[0]) - p1_v) > 1e-8:
+            raise ContractError("0th weighted Chebyshev moments must match (p0, p1)")
+
+        object.__setattr__(self, "p0", p0_v)
+        object.__setattr__(self, "p1", p1_v)
+        object.__setattr__(self, "bounds", (lo, hi))
+        object.__setattr__(self, "m0_unit", u0)
+        object.__setattr__(self, "m1_unit", u1)
+        object.__setattr__(self, "m0_cheb", c0)
+        object.__setattr__(self, "m1_cheb", c1)
+
+        band_fields = (self.m0_cheb_lo, self.m0_cheb_hi, self.m1_cheb_lo, self.m1_cheb_hi)
+        if any(x is not None for x in band_fields):
+            if not all(x is not None for x in band_fields):
+                raise ContractError("All four Moment-DRO band arrays must be set together")
+            c0_lo = _as_readonly_1d_float(self.m0_cheb_lo, "m0_cheb_lo")  # type: ignore[arg-type]
+            c0_hi = _as_readonly_1d_float(self.m0_cheb_hi, "m0_cheb_hi")  # type: ignore[arg-type]
+            c1_lo = _as_readonly_1d_float(self.m1_cheb_lo, "m1_cheb_lo")  # type: ignore[arg-type]
+            c1_hi = _as_readonly_1d_float(self.m1_cheb_hi, "m1_cheb_hi")  # type: ignore[arg-type]
+            if not (c0_lo.size == c0_hi.size == c1_lo.size == c1_hi.size == c0.size):
+                raise ContractError("Moment-DRO band lengths must match m0_cheb length")
+            if np.any(c0_lo > c0_hi + 1e-12) or np.any(c1_lo > c1_hi + 1e-12):
+                raise ContractError("Lower Chebyshev moment bounds must not exceed upper bounds")
+            # |T_r(u)| <= 1 on [-1, 1] => weighted moment must overlap [-p_k, p_k]
+            if np.any(c0_lo > p0_v + 1e-9) or np.any(c0_hi < -p0_v - 1e-9):
+                raise InfeasibleMomentsError(
+                    "Arm 0 Chebyshev moment band has empty intersection with [-p0, p0]"
+                )
+            if np.any(c1_lo > p1_v + 1e-9) or np.any(c1_hi < -p1_v - 1e-9):
+                raise InfeasibleMomentsError(
+                    "Arm 1 Chebyshev moment band has empty intersection with [-p1, p1]"
+                )
+            object.__setattr__(self, "m0_cheb_lo", c0_lo)
+            object.__setattr__(self, "m0_cheb_hi", c0_hi)
+            object.__setattr__(self, "m1_cheb_lo", c1_lo)
+            object.__setattr__(self, "m1_cheb_hi", c1_hi)
+
     @property
     def degree(self) -> int:
         return int(self.m0_cheb.size - 1)
@@ -414,12 +565,51 @@ class MomentSummary:
 
     @property
     def manski_bounds(self) -> tuple[float, float]:
+        """Conservative Manski bounds accounting for first-moment uncertainty when `is_dro=True`."""
+        if self.is_dro:
+            assert (
+                self.m0_cheb_lo is not None
+                and self.m0_cheb_hi is not None
+                and self.m1_cheb_lo is not None
+                and self.m1_cheb_hi is not None
+            )
+            u0_lo = max(0.0, min(1.0, 0.5 * (1.0 + float(self.m0_cheb_lo[1]) / self.p0)))
+            u0_hi = max(0.0, min(1.0, 0.5 * (1.0 + float(self.m0_cheb_hi[1]) / self.p0)))
+            u1_lo = max(0.0, min(1.0, 0.5 * (1.0 + float(self.m1_cheb_lo[1]) / self.p1)))
+            u1_hi = max(0.0, min(1.0, 0.5 * (1.0 + float(self.m1_cheb_hi[1]) / self.p1)))
+            lo_u = self.p1 * u1_lo - (self.p0 * u0_hi + self.p1)
+            hi_u = (self.p1 * u1_hi + self.p0) - self.p0 * u0_lo
+            return (self.span * lo_u, self.span * hi_u)
         e1_u = self.p1 * float(self.m1_unit[1])
         e0_u = self.p0 * float(self.m0_unit[1])
-        # In [0, 1]: E[Y(1)] in [e1_u, e1_u + p0], E[Y(0)] in [e0_u, e0_u + p1]
         lo_u = e1_u - (e0_u + self.p1)
         hi_u = (e1_u + self.p0) - e0_u
         return (self.span * lo_u, self.span * hi_u)
+
+    @classmethod
+    def _from_unit_moments(
+        cls,
+        *,
+        p0: float,
+        p1: float,
+        u0: NDArray[np.float64],
+        u1: NDArray[np.float64],
+        bounds: tuple[float, float],
+    ) -> MomentSummary:
+        validate_hausdorff_moments(u0, label="m0")
+        validate_hausdorff_moments(u1, label="m1")
+        c_mat = shifted_chebyshev_matrix(u0.size - 1)
+        m0_cheb = p0 * (c_mat @ u0)
+        m1_cheb = p1 * (c_mat @ u1)
+        return cls(
+            p0=p0,
+            p1=p1,
+            bounds=bounds,
+            m0_unit=u0,
+            m1_unit=u1,
+            m0_cheb=m0_cheb,
+            m1_cheb=m1_cheb,
+        )
 
     @classmethod
     def from_raw_moments(
@@ -436,8 +626,8 @@ class MomentSummary:
         """Construct from conditional raw moments E[Y^r | X=0], E[Y^r | X=1] (r = 0..d)."""
         p0_v, p1_v = _resolve_masses(p0=p0, p1=p1, n0=n0, n1=n1)
         lo, hi = validate_bounds(bounds)
-        m0_arr = _as_clean_1d_float(m0, "m0")
-        m1_arr = _as_clean_1d_float(m1, "m1")
+        m0_arr = _as_readonly_1d_float(m0, "m0")
+        m1_arr = _as_readonly_1d_float(m1, "m1")
         if m0_arr.size != m1_arr.size:
             raise ContractError(
                 f"m0 and m1 must have equal length, got {m0_arr.size} vs {m1_arr.size}"
@@ -449,21 +639,7 @@ class MomentSummary:
 
         u0 = affine_moments_to_unit(m0_arr, (lo, hi))
         u1 = affine_moments_to_unit(m1_arr, (lo, hi))
-        validate_hausdorff_moments(u0, label="m0")
-        validate_hausdorff_moments(u1, label="m1")
-
-        c_mat = shifted_chebyshev_matrix(u0.size - 1)
-        m0_cheb = p0_v * (c_mat @ u0)
-        m1_cheb = p1_v * (c_mat @ u1)
-        return cls(
-            p0=p0_v,
-            p1=p1_v,
-            bounds=(lo, hi),
-            m0_unit=u0,
-            m1_unit=u1,
-            m0_cheb=m0_cheb,
-            m1_cheb=m1_cheb,
-        )
+        return cls._from_unit_moments(p0=p0_v, p1=p1_v, u0=u0, u1=u1, bounds=(lo, hi))
 
     @classmethod
     def from_mean_std(
@@ -479,12 +655,26 @@ class MomentSummary:
         n0: int | None = None,
         n1: int | None = None,
     ) -> MomentSummary:
-        """Convenience constructor from group means and standard deviations (degree 2)."""
-        if std0 < 0.0 or std1 < 0.0:
-            raise ContractError(f"Standard deviations must be >= 0, got std0={std0}, std1={std1}")
-        m0 = [1.0, float(mean0), float(mean0) ** 2 + float(std0) ** 2]
-        m1 = [1.0, float(mean1), float(mean1) ** 2 + float(std1) ** 2]
-        return cls.from_raw_moments(m0=m0, m1=m1, bounds=bounds, p0=p0, p1=p1, n0=n0, n1=n1)
+        """Convenience constructor from group means and standard deviations (degree 2).
+
+        Directly normalizes mean and std to unit [0, 1] coordinates to avoid large-shift cancellation.
+        """
+        p0_v, p1_v = _resolve_masses(p0=p0, p1=p1, n0=n0, n1=n1)
+        lo, hi = validate_bounds(bounds)
+        m0_v = validate_finite_real(mean0, "mean0")
+        s0_v = validate_finite_real(std0, "std0")
+        m1_v = validate_finite_real(mean1, "mean1")
+        s1_v = validate_finite_real(std1, "std1")
+        if s0_v < 0.0 or s1_v < 0.0:
+            raise ContractError(f"Standard deviations must be >= 0, got std0={s0_v}, std1={s1_v}")
+        span = hi - lo
+        mu0_u = (m0_v - lo) / span
+        sd0_u = s0_v / span
+        mu1_u = (m1_v - lo) / span
+        sd1_u = s1_v / span
+        u0 = np.array([1.0, mu0_u, mu0_u * mu0_u + sd0_u * sd0_u], dtype=np.float64)
+        u1 = np.array([1.0, mu1_u, mu1_u * mu1_u + sd1_u * sd1_u], dtype=np.float64)
+        return cls._from_unit_moments(p0=p0_v, p1=p1_v, u0=u0, u1=u1, bounds=(lo, hi))
 
     @classmethod
     def from_chebyshev_bands(
@@ -498,22 +688,16 @@ class MomentSummary:
         m1_cheb_lo: ArrayLike,
         m1_cheb_hi: ArrayLike,
     ) -> MomentSummary:
-        """Construct a Moment-DRO summary directly from weighted shifted-Chebyshev moment bands.
-
-        Here m_k_cheb[r] bounds p_k * E[T_r(2*Y_unit - 1) | X=k] for r = 0..d,
-        with r=0 pinned to exact arm masses (p0, p1).
-        """
+        """Construct a Moment-DRO summary directly from weighted shifted-Chebyshev moment bands."""
         p0_v, p1_v = _resolve_masses(p0=p0, p1=p1, n0=None, n1=None)
         lo, hi = validate_bounds(bounds)
-        c0_lo = _as_clean_1d_float(m0_cheb_lo, "m0_cheb_lo")
-        c0_hi = _as_clean_1d_float(m0_cheb_hi, "m0_cheb_hi")
-        c1_lo = _as_clean_1d_float(m1_cheb_lo, "m1_cheb_lo")
-        c1_hi = _as_clean_1d_float(m1_cheb_hi, "m1_cheb_hi")
+        c0_lo = _as_readonly_1d_float(m0_cheb_lo, "m0_cheb_lo")
+        c0_hi = _as_readonly_1d_float(m0_cheb_hi, "m0_cheb_hi")
+        c1_lo = _as_readonly_1d_float(m1_cheb_lo, "m1_cheb_lo")
+        c1_hi = _as_readonly_1d_float(m1_cheb_hi, "m1_cheb_hi")
         lens = {c0_lo.size, c0_hi.size, c1_lo.size, c1_hi.size}
         if len(lens) != 1 or c0_lo.size < 2:
             raise ContractError("All Chebyshev band arrays must have identical length >= 2")
-        if np.any(c0_lo > c0_hi + 1e-12) or np.any(c1_lo > c1_hi + 1e-12):
-            raise ContractError("Lower Chebyshev moment bounds must not exceed upper bounds")
         if abs(float(c0_lo[0]) - p0_v) > 1e-9 or abs(float(c0_hi[0]) - p0_v) > 1e-9:
             raise ContractError("0th weighted Chebyshev moment for arm 0 must equal p0")
         if abs(float(c1_lo[0]) - p1_v) > 1e-9 or abs(float(c1_hi[0]) - p1_v) > 1e-9:
@@ -521,13 +705,12 @@ class MomentSummary:
 
         c0_mid = 0.5 * (c0_lo + c0_hi)
         c1_mid = 0.5 * (c1_lo + c1_hi)
-        # Recover midpoint unit mean from T_1(2y-1) = 2y - 1 => y = (1 + T_1)/2
         u0_mid = np.zeros(c0_mid.size, dtype=np.float64)
         u1_mid = np.zeros(c1_mid.size, dtype=np.float64)
         u0_mid[0] = 1.0
         u1_mid[0] = 1.0
-        u0_mid[1] = 0.5 * (1.0 + float(c0_mid[1]) / p0_v)
-        u1_mid[1] = 0.5 * (1.0 + float(c1_mid[1]) / p1_v)
+        u0_mid[1] = max(0.0, min(1.0, 0.5 * (1.0 + float(c0_mid[1]) / p0_v)))
+        u1_mid[1] = max(0.0, min(1.0, 0.5 * (1.0 + float(c1_mid[1]) / p1_v)))
 
         return cls(
             p0=p0_v,
@@ -546,6 +729,8 @@ class MomentSummary:
     def with_chebyshev_radius(self, radius: float | ArrayLike) -> MomentSummary:
         """Return a Moment-DRO summary relaxing higher Chebyshev moments (r >= 1) by +/- radius."""
         d = self.degree
+        if isinstance(radius, bool):
+            raise ContractError("radius must be a non-negative real number or array, not bool")
         if isinstance(radius, (int, float, np.floating, np.integer)):
             r_val = float(radius)
             if not math.isfinite(r_val) or r_val < 0.0:
@@ -553,7 +738,7 @@ class MomentSummary:
             delta = np.full(d + 1, r_val, dtype=np.float64)
             delta[0] = 0.0
         else:
-            delta = _as_clean_1d_float(radius, "radius")
+            delta = _as_readonly_1d_float(radius, "radius")
             if delta.size != d + 1:
                 raise ContractError(f"radius length {delta.size} must match degree + 1 = {d + 1}")
             if np.any(delta < 0.0):
@@ -586,13 +771,17 @@ def _resolve_masses(
     if not has_p and not has_n:
         raise ContractError("Must specify either (p0, p1) or (n0, n1)")
     if has_n:
-        if n0 is None or n1 is None or n0 <= 0 or n1 <= 0:
-            raise ContractError(f"n0 and n1 must both be positive integers, got n0={n0}, n1={n1}")
-        tot = n0 + n1
-        return n0 / tot, n1 / tot
-    assert p0 is not None and p1 is not None
-    p0_v, p1_v = float(p0), float(p1)
-    if not (math.isfinite(p0_v) and math.isfinite(p1_v)) or p0_v <= 0.0 or p1_v <= 0.0:
+        if n0 is None or n1 is None:
+            raise ContractError("Both n0 and n1 must be provided together")
+        n0_i = validate_positive_int(n0, "n0", min_value=1)
+        n1_i = validate_positive_int(n1, "n1", min_value=1)
+        tot = n0_i + n1_i
+        return n0_i / tot, n1_i / tot
+    if p0 is None or p1 is None:
+        raise ContractError("Both p0 and p1 must be provided together")
+    p0_v = validate_finite_real(p0, "p0")
+    p1_v = validate_finite_real(p1, "p1")
+    if p0_v <= 0.0 or p1_v <= 0.0:
         raise ContractError(f"p0 and p1 must be positive finite numbers, got ({p0}, {p1})")
     if abs(p0_v + p1_v - 1.0) > 1e-9:
         raise ContractError(f"p0 + p1 must equal 1.0, got {p0_v + p1_v}")
@@ -601,7 +790,7 @@ def _resolve_masses(
 
 @dataclass(frozen=True)
 class BoundResult:
-    """Immutable result for a single Gamma sensitivity bound query."""
+    """Immutable numerical result for a single Gamma sensitivity bound query."""
 
     gamma: float
     model: SensitivityModel
@@ -621,9 +810,17 @@ class BoundResult:
     def width(self) -> float:
         return self.upper - self.lower
 
-    def excludes(self, threshold: float = 0.0) -> bool:
-        """True if the identification interval strictly excludes `threshold`."""
-        return self.lower > threshold or self.upper < threshold
+    def excludes(self, threshold: float = 0.0, *, tol: float = 0.0) -> bool:
+        """True if the numerical identification interval clears `threshold` by more than `tol`.
+
+        Note: for floating-point conic solver results near the boundary, pass a positive
+        safety margin `tol` or use `certify_bound(...)` for exact rational proof of exclusion.
+        """
+        t_val = validate_finite_real(threshold, "threshold")
+        tol_v = validate_finite_real(tol, "tol")
+        if tol_v < 0.0:
+            raise ContractError(f"tol must be >= 0, got {tol}")
+        return self.lower > t_val + tol_v or self.upper < t_val - tol_v
 
     def to_dict(self) -> dict[str, Any]:
         return {

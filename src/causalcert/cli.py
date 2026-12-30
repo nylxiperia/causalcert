@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -21,13 +22,33 @@ from .exceptions import CausalCertError, ContractError
 from .graphs import DiscreteTable, falsify_graph, solve_ctm_bounds
 
 
+def _dump_json(payload: Any) -> str:
+    return json.dumps(payload, indent=2, allow_nan=False)
+
+
 def _parse_bounds_arg(raw: str | None) -> tuple[float, float] | None:
     if raw is None:
         return None
     parts = [p.strip() for p in raw.split(",")]
     if len(parts) != 2:
         raise ContractError(f"--bounds must be 'low,high', got {raw!r}")
-    return (float(parts[0]), float(parts[1]))
+    try:
+        return (float(parts[0]), float(parts[1]))
+    except ValueError as exc:
+        raise ContractError(f"--bounds must contain two numbers, got {raw!r}") from exc
+
+
+def _parse_exact_binary_token(raw: str, row_idx: int) -> int:
+    s = raw.strip()
+    if s in ("0", "1"):
+        return int(s)
+    try:
+        fv = float(s)
+    except ValueError as exc:
+        raise ContractError(f"Row {row_idx}: treatment must be 0 or 1, got {raw!r}") from exc
+    if not math.isfinite(fv) or fv not in (0.0, 1.0):
+        raise ContractError(f"Row {row_idx}: treatment must be exact 0 or 1, got {raw!r}")
+    return int(fv)
 
 
 def _load_csv_sample(
@@ -44,31 +65,37 @@ def _load_csv_sample(
     t_vals: list[int] = []
     y_vals: list[float] = []
     s_vals: list[str] = []
-    with p.open("r", encoding="utf-8", newline="") as fh:
-        reader = csv.DictReader(fh)
-        if reader.fieldnames is None:
-            raise ContractError(f"CSV file has no header: {path}")
-        for col in (treatment_col, outcome_col):
-            if col not in reader.fieldnames:
-                raise ContractError(f"Column {col!r} not found in CSV header {reader.fieldnames}")
-        if strata_col is not None and strata_col not in reader.fieldnames:
-            raise ContractError(f"Strata column {strata_col!r} not found in CSV header")
-        for row_idx, row in enumerate(reader, start=2):
-            try:
-                t_raw = row[treatment_col].strip()
-                t_int = int(float(t_raw))
-                if t_int not in (0, 1):
-                    raise ContractError(f"Row {row_idx}: treatment must be 0 or 1, got {t_raw!r}")
-                t_vals.append(t_int)
-                y_vals.append(float(row[outcome_col]))
+    try:
+        with p.open("r", encoding="utf-8", newline="") as fh:
+            reader = csv.DictReader(fh)
+            if reader.fieldnames is None:
+                raise ContractError(f"CSV file has no header: {path}")
+            for col in (treatment_col, outcome_col):
+                if col not in reader.fieldnames:
+                    raise ContractError(
+                        f"Column {col!r} not found in CSV header {reader.fieldnames}"
+                    )
+            if strata_col is not None and strata_col not in reader.fieldnames:
+                raise ContractError(f"Strata column {strata_col!r} not found in CSV header")
+            for row_idx, row in enumerate(reader, start=2):
+                raw_t = row.get(treatment_col)
+                raw_y = row.get(outcome_col)
+                if raw_t is None or raw_y is None:
+                    raise ContractError(f"Row {row_idx}: missing required column value")
+                t_vals.append(_parse_exact_binary_token(raw_t, row_idx))
+                try:
+                    y_vals.append(float(raw_y))
+                except ValueError as exc:
+                    raise ContractError(
+                        f"Row {row_idx}: invalid numeric outcome {raw_y!r}"
+                    ) from exc
                 if strata_col is not None:
-                    s_vals.append(row[strata_col])
-            except CausalCertError:
-                raise
-            except Exception as exc:
-                raise ContractError(
-                    f"Row {row_idx}: failed to parse numeric fields ({exc})"
-                ) from exc
+                    raw_s = row.get(strata_col)
+                    if raw_s is None or raw_s.strip() == "":
+                        raise ContractError(f"Row {row_idx}: missing strata value")
+                    s_vals.append(raw_s)
+    except OSError as exc:
+        raise ContractError(f"Failed to read CSV file {path}: {exc}") from exc
     return SampleData.from_treatment_outcome(
         t_vals,
         y_vals,
@@ -77,20 +104,38 @@ def _load_csv_sample(
     )
 
 
-def _load_moments_json(path: str) -> MomentSummary:
+def _read_json_object(path: str, label: str) -> dict[str, Any]:
     p = Path(path)
     if not p.is_file():
-        raise ContractError(f"Moments JSON file not found: {path}")
-    spec: dict[str, Any] = json.loads(p.read_text(encoding="utf-8"))
-    if "bounds" not in spec or len(spec["bounds"]) != 2:
+        raise ContractError(f"{label} file not found: {path}")
+    try:
+        parsed = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ContractError(f"Failed to parse {label} JSON ({path}): {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ContractError(f"{label} JSON must be an object")
+    return parsed
+
+
+def _load_moments_json(path: str) -> MomentSummary:
+    spec = _read_json_object(path, "Moments")
+    bounds_raw = spec.get("bounds")
+    if not isinstance(bounds_raw, list) or len(bounds_raw) != 2:
         raise ContractError("Moments JSON must define bounds: [low, high]")
-    bounds = (float(spec["bounds"][0]), float(spec["bounds"][1]))
-    if "mean0" in spec and "std0" in spec:
+    try:
+        bounds = (float(bounds_raw[0]), float(bounds_raw[1]))
+    except (TypeError, ValueError) as exc:
+        raise ContractError(f"Invalid bounds in moments JSON: {bounds_raw!r}") from exc
+
+    if any(k in spec for k in ("mean0", "std0", "mean1", "std1")):
+        missing = [k for k in ("mean0", "std0", "mean1", "std1") if k not in spec]
+        if missing:
+            raise ContractError(f"Moments JSON missing required fields: {missing}")
         summary = MomentSummary.from_mean_std(
-            mean0=float(spec["mean0"]),
-            std0=float(spec["std0"]),
-            mean1=float(spec["mean1"]),
-            std1=float(spec["std1"]),
+            mean0=spec["mean0"],
+            std0=spec["std0"],
+            mean1=spec["mean1"],
+            std1=spec["std1"],
             bounds=bounds,
             p0=spec.get("p0"),
             p1=spec.get("p1"),
@@ -117,11 +162,8 @@ def _load_moments_json(path: str) -> MomentSummary:
 
 
 def _load_table_json(path: str) -> DiscreteTable:
-    p = Path(path)
-    if not p.is_file():
-        raise ContractError(f"Table JSON file not found: {path}")
-    spec: dict[str, Any] = json.loads(p.read_text(encoding="utf-8"))
-    n_x = int(spec.get("n_x", 2))
+    spec = _read_json_object(path, "Table")
+    n_x = spec.get("n_x", 2)
     if "counts" in spec:
         return DiscreteTable.from_counts(spec["counts"], n_x=n_x)
     if "probs" in spec:
@@ -244,12 +286,15 @@ def main(argv: list[str] | None = None) -> int:
                 seed=args.seed,
                 deg_lam=args.deg_lam,
             )
-            print(json.dumps(res.to_dict(), indent=2))
+            print(_dump_json(res.to_dict()))
             return 0
 
         if args.command == "curve":
             data = _load_input(args)
-            gammas = [float(x.strip()) for x in args.gammas.split(",") if x.strip()]
+            try:
+                gammas = [float(x.strip()) for x in args.gammas.split(",") if x.strip()]
+            except ValueError as exc:
+                raise ContractError(f"Invalid --gammas list: {args.gammas!r}") from exc
             res_c = sensitivity_curve(
                 data,
                 gammas,
@@ -260,7 +305,7 @@ def main(argv: list[str] | None = None) -> int:
                 seed=args.seed,
                 deg_lam=args.deg_lam,
             )
-            print(json.dumps(res_c.to_dict(), indent=2))
+            print(_dump_json(res_c.to_dict()))
             return 0
 
         if args.command == "critical-gamma":
@@ -278,16 +323,19 @@ def main(argv: list[str] | None = None) -> int:
                 max_gamma=args.max_gamma,
                 tol=args.tol,
             )
-            print(json.dumps(res_g.to_dict(), indent=2))
+            print(_dump_json(res_g.to_dict()))
             return 0
 
         if args.command == "certify":
             summary = _load_moments_json(args.moments_json)
             cert = certify_bound(summary, args.gamma, sense=args.sense, deg_lam=args.deg_lam)
             out_path = Path(args.out)
-            out_path.write_text(json.dumps(cert, indent=2), encoding="utf-8")
+            try:
+                out_path.write_text(_dump_json(cert), encoding="utf-8")
+            except OSError as exc:
+                raise ContractError(f"Failed to write certificate to {out_path}: {exc}") from exc
             print(
-                json.dumps(
+                _dump_json(
                     {
                         "ok": True,
                         "out": str(out_path),
@@ -295,15 +343,14 @@ def main(argv: list[str] | None = None) -> int:
                         "certified_ate_bound_rat": cert["certified_ate_bound_rat"],
                         "certified_ate_bound_float": cert["certified_ate_bound_float"],
                         "gen_sec": cert["gen_sec"],
-                    },
-                    indent=2,
+                    }
                 )
             )
             return 0
 
         if args.command == "verify-cert":
             ver = verify_certificate_file(args.cert_path)
-            print(json.dumps(ver, indent=2))
+            print(_dump_json(ver))
             return 0
 
         if args.command in ("graph-bounds", "falsify-graph"):
@@ -313,18 +360,24 @@ def main(argv: list[str] | None = None) -> int:
                 tol = max(tol, table.hoeffding_radius(args.hoeffding_alpha))
             if args.command == "graph-bounds":
                 res_gb = solve_ctm_bounds(table, query=args.query, sample_tol=tol)
-                print(json.dumps(res_gb.to_dict(), indent=2))
+                print(_dump_json(res_gb.to_dict()))
                 return 0
             res_fg = falsify_graph(table, graph=args.graph, sample_tol=tol)
-            print(json.dumps(res_fg.to_dict(), indent=2))
+            print(_dump_json(res_fg.to_dict()))
             return 0
 
         raise ContractError(f"Unknown command: {args.command}")
     except ContractError as exc:
-        print(json.dumps({"error": type(exc).__name__, "message": str(exc)}), file=sys.stderr)
+        print(
+            _dump_json({"error": type(exc).__name__, "message": str(exc)}),
+            file=sys.stderr,
+        )
         return 2
     except CausalCertError as exc:
-        print(json.dumps({"error": type(exc).__name__, "message": str(exc)}), file=sys.stderr)
+        print(
+            _dump_json({"error": type(exc).__name__, "message": str(exc)}),
+            file=sys.stderr,
+        )
         return 1
 
 

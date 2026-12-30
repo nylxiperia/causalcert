@@ -29,6 +29,7 @@ from .graphs import (
     falsify_graph,
     solve_ctm_bounds,
 )
+from .plot import plot_sensitivity_curve
 
 __all__ = [
     "SampleData",
@@ -47,6 +48,7 @@ __all__ = [
     "verify_certificate_file",
     "solve_ctm_bounds",
     "falsify_graph",
+    "plot_sensitivity_curve",
     "CausalCertError",
     "ContractError",
     "InfeasibleMomentsError",

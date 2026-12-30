@@ -1,10 +1,20 @@
 """Universal Hall Projection, Epigraph Min-Cost Flow, and Non-LP Causal Graph Falsification.
 
-100% open-source solver stack (native Clarabel + SciPy HiGHS / max-flow, zero COPT/CVXPY).
+100% open-source solver stack (native Clarabel + SciPy HiGHS, zero COPT/CVXPY).
+
+Model specification (2-hyperedge independent-response causal models):
+  - `ctm`: Structural chain X -> M -> Y where response mechanisms satisfy R_M _|_ R_Y
+    (no unobserved M <-> Y confounding) while treatment selection P(X | R_M, R_Y) is
+    unrestricted (permitting X <-> M and X <-> Y confounding). This strictly generalizes
+    the identified front-door graph.
+  - `fork`: Structural fork X -> M, X -> Y where R_M _|_ R_Y (no unobserved M <-> Y
+    confounding) while treatment selection P(X | R_M, R_Y) is unrestricted.
+
 Supports:
-  - Binary CTM (X -> M -> Y, X <-> Y): `ate`, `y1`, `y0`, and irreducible Pearl `pn` / `pn_cond`
-  - 3-Dose Clinical Trial CTM (|X| = 3): `y0`, `y1`, `y2`, `ate_2_0`, `ate_1_0`, `ate_2_1`
-  - Non-LP Causal Graph Falsification (`fork` and `ctm`) with optional finite-sample tolerance
+  - Binary CTM (n_x = 2): `ate`, `y1`, `y0`, and irreducible Pearl `pn` / `pn_cond`
+  - 3-Dose Clinical Trial CTM (n_x = 3): `y0`, `y1`, `y2`, `ate_2_0`, `ate_1_0`, `ate_2_1`
+  - Non-LP Causal Graph Falsification (`fork` and `ctm`) with three-state status
+    (`falsified`, `not_falsified`, `indeterminate`) and finite-sample tolerance.
 """
 
 from __future__ import annotations
@@ -17,10 +27,17 @@ import numpy as np
 import scipy.sparse as sp
 from numpy.typing import NDArray
 from scipy.optimize import linprog
-from scipy.sparse.csgraph import maximum_flow
 
-from ..exceptions import ContractError
-from .moment_sdp import build_localizing_svec_csc, gen_monoms, poly_add, poly_mul, solve_moment_sdp
+from ..domain import validate_finite_real, validate_positive_int
+from ..exceptions import ContractError, SolverFailedError
+from .moment_sdp import (
+    build_localizing_svec_csc,
+    check_moment_sdp_feasibility,
+    gen_monoms,
+    poly_add,
+    poly_mul,
+    solve_moment_sdp,
+)
 from .tables import CTMQuery, DiscreteTable, FalsificationResult, GraphBoundResult, GraphKind
 
 _RM_2 = list(product([0, 1], repeat=2))
@@ -32,7 +49,7 @@ def _build_obs_structure(
     graph: GraphKind,
     n_x: int,
 ) -> tuple[NDArray[np.float64], NDArray[np.int64], list[set[int]], list[tuple[int, ...]]]:
-    """Build observational linear map A_obs (4*n_x x 4*n_x*...) and per-response observation map."""
+    """Build observational linear map A_obs (4*n_x x n_q) and per-response observation map."""
     rm_list = _RM_2 if n_x == 2 else _RM_3
     n_a = len(rm_list)
     n_b = len(_RY_2)
@@ -67,7 +84,7 @@ def _solve_lp_bounds(
     sample_tol: float,
 ) -> tuple[float, float]:
     """Baseline single-hyperedge LP bounds with optional L-inf finite-sample relaxation."""
-    n_obs, n_q = a_obs.shape
+    _n_obs, n_q = a_obs.shape
     ones_row = np.ones((1, n_q), dtype=np.float64)
     if sample_tol <= 0.0:
         r_lo = linprog(c_vec, A_eq=a_obs, b_eq=p_vec, bounds=(0.0, 1.0), method="highs")
@@ -93,10 +110,13 @@ def _solve_lp_bounds(
             bounds=(0.0, 1.0),
             method="highs",
         )
-    if not (r_lo.success and r_hi.success):
-        raise ContractError(
-            "Observational table is LP-infeasible for the requested graph/tolerance"
-        )
+    for res, tag in ((r_lo, "min"), (r_hi, "max")):
+        if not res.success:
+            if res.status == 2:
+                raise ContractError(
+                    f"Observational table is LP-infeasible ({tag}) for the requested graph/tolerance"
+                )
+            raise SolverFailedError(f"HiGHS LP failed ({tag}, status={res.status}): {res.message}")
     return float(r_lo.fun), float(-r_hi.fun)
 
 
@@ -121,45 +141,13 @@ def _check_lp_compatible(
             bounds=(0.0, 1.0),
             method="highs",
         )
-    return bool(res.success)
-
-
-def _separate_universal_hall(
-    m_flat: NDArray[np.float64],
-    e_obs: list[set[int]],
-    p_obs: NDArray[np.float64],
-) -> tuple[float, float, NDArray[np.int64], set[int]]:
-    """Exact max-flow separation oracle for Universal K-Bridge Hall inequalities."""
-    n_u = len(e_obs)
-    m = p_obs.size
-    n_nodes = n_u + m + 2
-    sink = n_nodes - 1
-    scale = 10**7
-    inf_cap = 10**9
-    cap = np.zeros((n_nodes, n_nodes), dtype=np.int64)
-    for u in range(n_u):
-        w = int(round(max(0.0, float(m_flat[u])) * scale))
-        if w > 0:
-            cap[0, 1 + u] = w
-        for v in e_obs[u]:
-            cap[1 + u, 1 + n_u + v] = inf_cap
-    for v in range(m):
-        cap[1 + n_u + v, sink] = int(round(max(0.0, float(p_obs[v])) * scale))
-
-    res_f = maximum_flow(sp.csr_matrix(cap), 0, sink)
-    residual = cap - res_f.flow.toarray()
-    vis = {0}
-    stack = [0]
-    while stack:
-        cur = stack.pop()
-        for nxt in range(n_nodes):
-            if nxt not in vis and residual[cur, nxt] > 0:
-                vis.add(nxt)
-                stack.append(nxt)
-    w_set = {v for v in range(m) if (1 + n_u + v) in vis}
-    h_vec = np.array([1 if e_obs[u].issubset(w_set) else 0 for u in range(n_u)], dtype=np.int64)
-    rhs = float(sum(p_obs[v] for v in w_set))
-    return float(np.dot(h_vec, m_flat)) - rhs, rhs, h_vec, w_set
+    if res.success:
+        return True
+    if res.status == 2:
+        return False
+    raise SolverFailedError(
+        f"HiGHS LP feasibility check failed (status={res.status}): {res.message}"
+    )
 
 
 def _hall_subset_slack_coeff(w_size: int, total_cells: int) -> float:
@@ -220,8 +208,6 @@ class _BinaryHallL2Cache:
             for j in range(4)
         ]
 
-        # Precompute all unique non-trivial Hall cut masks H and their localizing matrices for -sum_{u in H} alpha_i beta_j
-        self.hall_masks: list[tuple[tuple[int, ...], list[tuple[int, ...]]]] = []
         by_h: dict[tuple[int, ...], list[tuple[int, ...]]] = {}
         for wm in range(1, 255):
             w_bits = tuple(v for v in range(8) if (wm >> v) & 1)
@@ -242,7 +228,6 @@ class _BinaryHallL2Cache:
             s_neg = build_localizing_svec_csc(self.m1, neg_h, self.i4, self.n_y, self.nv)
             self.hall_h_mats.append((h_tup, w_list, s_neg))
 
-        # Precompute CTM query objective vectors (in both q-space and y4-space)
         self.c_q: dict[str, NDArray[np.float64]] = {}
         self.obj_y: dict[str, NDArray[np.float64]] = {}
         if graph == "ctm":
@@ -364,7 +349,6 @@ class _BinaryPNEpigraphCache:
             ]
         )
 
-        # Map y -> M_flat (16,)
         mr, mc, mv = [], [], []
         for u in range(16):
             for e, v in self.ab[u // 4][u % 4].items():
@@ -373,7 +357,6 @@ class _BinaryPNEpigraphCache:
                 mv.append(v)
         self.a_ym = sp.csc_matrix((mv, (mr, mc)), shape=(16, self.n_y), dtype=np.float64)
 
-        # Hall masks in 7-var space
         by_h: dict[tuple[int, ...], list[tuple[int, ...]]] = {}
         for wm in range(1, 255):
             w_bits = tuple(v for v in range(8) if (wm >> v) & 1)
@@ -395,7 +378,6 @@ class _BinaryPNEpigraphCache:
                 (w_list, build_localizing_svec_csc(self.m1, neg_h, self.i4, self.n_y, self.nv))
             )
 
-        # Dual Min-Cost Flow constraint matrix (32 x 24)
         self.a_du = np.zeros((32, 24), dtype=np.float64)
         for r in range(2):
             for u in range(16):
@@ -414,7 +396,7 @@ def _get_pn_epigraph_cache() -> _BinaryPNEpigraphCache:
 
 
 class _ThreeDoseHallL2Cache:
-    """Precompiled 10-var Hall-L2 (66x66) engine for 3-dose CTM (N=96 -> d_Hall=10)."""
+    """Precompiled 10-var Hall-L2 (66x66) engine for 3-dose CTM with exact 12-cell subset oracle."""
 
     def __init__(self) -> None:
         self.a_obs, self.obs_map, self.e_obs, _ = _build_obs_structure("ctm", 3)
@@ -461,7 +443,31 @@ class _ThreeDoseHallL2Cache:
                     mv.append(v)
         self.a_ym = sp.csc_matrix((mv, (mr, mc)), shape=(32, self.n_y), dtype=np.float64)
 
-        # Query vectors for y0, y1, y2, ate (=y1-y0), ate_1_0, ate_2_0, ate_2_1
+        # Precompute exact vectorized 12-cell subset matrices for exact separation under any sample_tol!
+        # Only 2^12 - 2 = 4094 non-trivial subsets -> matrix multiply takes < 0.2 ms with ZERO rounding!
+        w_masks = np.arange(1, (1 << 12) - 1, dtype=np.int32)
+        w_bits = ((w_masks[:, None] >> np.arange(12, dtype=np.int32)[None, :]) & 1).astype(
+            np.float64
+        )
+        w_sizes = np.sum(w_bits, axis=1)
+        slack_coeffs = np.minimum(w_sizes, 12.0 - w_sizes)
+        # Response u is covered by W iff all 3 of its observed cells are in W
+        u_req_mask = np.array(
+            [
+                (1 << int(self.obs_map[0, u]))
+                | (1 << int(self.obs_map[1, u]))
+                | (1 << int(self.obs_map[2, u]))
+                for u in range(32)
+            ],
+            dtype=np.int32,
+        )
+        h_mat = ((w_masks[:, None] & u_req_mask[None, :]) == u_req_mask[None, :]).astype(np.float64)
+        h_sums = np.sum(h_mat, axis=1)
+        non_triv = (h_sums > 0) & (h_sums < 32)
+        self.sep_w_bits = w_bits[non_triv]
+        self.sep_slack = slack_coeffs[non_triv]
+        self.sep_h_mat = h_mat[non_triv]
+
         c_arms = [np.array([[float(ry[rm[x]]) for ry in _RY_2] for rm in _RM_3]) for x in range(3)]
         c_mats = {
             "y0": c_arms[0],
@@ -486,6 +492,23 @@ class _ThreeDoseHallL2Cache:
                 ov[self.i4[e]] = v
             self.obj_y[qname] = ov
 
+    def separate_exact(
+        self,
+        m_hat: NDArray[np.float64],
+        p_vec: NDArray[np.float64],
+        sample_tol: float,
+    ) -> tuple[float, float, NDArray[np.int64]]:
+        """Exact zero-rounding separation over all 4,094 subsets with exact min(|W|, 12-|W|) slack."""
+        rhs_all = self.sep_w_bits @ p_vec + self.sep_slack * sample_tol
+        lhs_all = self.sep_h_mat @ m_hat
+        viols = lhs_all - rhs_all
+        best_i = int(np.argmax(viols))
+        return (
+            float(viols[best_i]),
+            float(rhs_all[best_i]),
+            self.sep_h_mat[best_i].astype(np.int64),
+        )
+
 
 @functools.lru_cache(maxsize=1)
 def _get_3dose_hall_cache() -> _ThreeDoseHallL2Cache:
@@ -504,22 +527,22 @@ def solve_ctm_bounds(
     sample_tol: float = 0.0,
     max_rounds: int = 8,
 ) -> GraphBoundResult:
-    """Compute certified non-LP partial identification bounds on a CTM graph (X -> M -> Y, X <-> Y)."""
-    if sample_tol < 0.0:
+    """Compute non-LP partial identification bounds on the 2-hyperedge CTM model."""
+    tol_v = validate_finite_real(sample_tol, "sample_tol")
+    if tol_v < 0.0:
         raise ContractError(f"sample_tol must be >= 0, got {sample_tol}")
+    rounds_i = validate_positive_int(max_rounds, "max_rounds", min_value=1)
     t0 = time.perf_counter()
 
     if table.n_x == 2:
         if query in ("pn", "pn_cond"):
-            return _solve_binary_ctm_pn(
-                table, query=query, sample_tol=sample_tol, max_rounds=max_rounds
-            )
+            return _solve_binary_ctm_pn(table, query=query, sample_tol=tol_v, max_rounds=rounds_i)
         if query not in ("ate", "y1", "y0"):
             raise ContractError(f"Unsupported query {query!r} for binary CTM (n_x=2)")
 
         cache = _get_binary_hall_cache("ctm")
-        lp_lo, lp_hi = _solve_lp_bounds(cache.a_obs, table.probs, cache.c_q[query], sample_tol)
-        cuts = cache.active_hall_cuts(table.probs, sample_tol)
+        lp_lo, lp_hi = _solve_lp_bounds(cache.a_obs, table.probs, cache.c_q[query], tol_v)
+        cuts = cache.active_hall_cuts(table.probs, tol_v)
         psd_blocks: list[tuple[int, sp.csc_matrix]] = [(28, cache.s_m2)] + list(cache.s_simplex)
         for rhs_v, _c_w, s_neg in cuts:
             psd_blocks.append((7, rhs_v * cache.s_m1_eye + s_neg))
@@ -539,7 +562,7 @@ def solve_ctm_bounds(
             upper=hi_val,
             lp_lower=lp_lo,
             lp_upper=lp_hi,
-            sample_tol=sample_tol,
+            sample_tol=tol_v,
             meta={
                 "n_x": 2,
                 "n_hall_cuts": len(cuts),
@@ -548,18 +571,17 @@ def solve_ctm_bounds(
             },
         )
 
-    # 3-dose CTM (n_x == 3)
     cache3 = _get_3dose_hall_cache()
     if query not in cache3.obj_y:
         raise ContractError(
             f"Unsupported query {query!r} for 3-dose CTM (n_x=3); expected one of {sorted(cache3.obj_y)}"
         )
-    lp_lo, lp_hi = _solve_lp_bounds(cache3.a_obs, table.probs, cache3.c_q[query], sample_tol)
+    lp_lo, lp_hi = _solve_lp_bounds(cache3.a_obs, table.probs, cache3.c_q[query], tol_v)
     lo_val, r_lo, c_lo = _solve_3dose_lazy_hall(
-        cache3, table.probs, cache3.obj_y[query], "min", sample_tol, max_rounds
+        cache3, table.probs, cache3.obj_y[query], "min", tol_v, rounds_i
     )
     hi_val, r_hi, c_hi = _solve_3dose_lazy_hall(
-        cache3, table.probs, cache3.obj_y[query], "max", sample_tol, max_rounds
+        cache3, table.probs, cache3.obj_y[query], "max", tol_v, rounds_i
     )
     return GraphBoundResult(
         graph="ctm",
@@ -569,11 +591,11 @@ def solve_ctm_bounds(
         upper=hi_val,
         lp_lower=lp_lo,
         lp_upper=lp_hi,
-        sample_tol=sample_tol,
+        sample_tol=tol_v,
         meta={
             "n_x": 3,
             "rounds": [r_lo, r_hi],
-            "cuts": [c_lo, c_hi],
+            "cuts_enforced": [c_lo, c_hi],
             "time_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         },
     )
@@ -587,21 +609,33 @@ def _solve_3dose_lazy_hall(
     sample_tol: float,
     max_rounds: int,
 ) -> tuple[float, int, int]:
-    cuts: list[tuple[float, NDArray[np.int64]]] = []
-    seen: set[bytes] = set()
+    # Map mask bytes -> (best_rhs, h_vec, compiled_csc) so tighter RHS for same mask replaces weaker cut
+    cuts_by_mask: dict[bytes, tuple[float, NDArray[np.int64], sp.csc_matrix]] = {}
 
-    def add_cut(rhs_v: float, h_vec: NDArray[np.int64]) -> None:
-        if 0 < int(h_vec.sum()) < 32 and rhs_v < 1.0 - 1e-12 and h_vec.tobytes() not in seen:
-            seen.add(h_vec.tobytes())
-            cuts.append((float(rhs_v), h_vec))
+    def compile_cut(rhs_v: float, h_vec: NDArray[np.int64]) -> sp.csc_matrix:
+        g: dict[tuple[int, ...], float] = {cache.e0: rhs_v}
+        for u in range(32):
+            if h_vec[u] == 1:
+                g = poly_add(g, cache.ab[u // 4][u % 4], -1.0)
+        return build_localizing_svec_csc(cache.m1, g, cache.i4, cache.n_y, cache.nv)
 
-    # Seed 12 single-complement cuts + top-8 tightest 3-cell cross-arm cuts (keep Clarabel KKT lean)
+    def upsert_cut(rhs_v: float, h_vec: NDArray[np.int64]) -> bool:
+        if not (0 < int(h_vec.sum()) < 32 and rhs_v < 1.0 - 1e-12):
+            return False
+        key = h_vec.tobytes()
+        prev = cuts_by_mask.get(key)
+        if prev is not None and rhs_v >= prev[0] - 1e-12:
+            return False
+        cuts_by_mask[key] = (float(rhs_v), h_vec, compile_cut(float(rhs_v), h_vec))
+        return True
+
+    # Seed 12 single-complement cuts + top-8 tightest 3-cell cross-arm cuts
     for v in range(12):
         w_set = set(range(12)) - {v}
         h_v = np.array(
             [1 if cache.e_obs[u].issubset(w_set) else 0 for u in range(32)], dtype=np.int64
         )
-        add_cut(1.0 - float(p_vec[v]) + sample_tol, h_v)
+        upsert_cut(1.0 - float(p_vec[v]) + sample_tol, h_v)
     triples: list[tuple[float, NDArray[np.int64]]] = []
     for o0 in range(4):
         for o1 in range(4, 8):
@@ -615,48 +649,32 @@ def _solve_3dose_lazy_hall(
                     triples.append((rhs_3, h_v))
     triples.sort(key=lambda item: item[0])
     for rhs_3, h_v in triples[:8]:
-        add_cut(rhs_3, h_v)
+        upsert_cut(rhs_3, h_v)
 
     eq_a = sp.csc_matrix(([1.0], ([0], [cache.i4[cache.e0]])), shape=(1, cache.n_y))
     eq_b = np.array([1.0], dtype=np.float64)
     q_obj = -ov if sense == "max" else ov
 
-    cut_mats: list[sp.csc_matrix] = []
-
-    def compile_cut(rhs_v: float, h_vec: NDArray[np.int64]) -> sp.csc_matrix:
-        g: dict[tuple[int, ...], float] = {cache.e0: rhs_v}
-        for u in range(32):
-            if h_vec[u] == 1:
-                g = poly_add(g, cache.ab[u // 4][u % 4], -1.0)
-        return build_localizing_svec_csc(cache.m1, g, cache.i4, cache.n_y, cache.nv)
-
-    for rhs_v, h_vec in cuts:
-        cut_mats.append(compile_cut(rhs_v, h_vec))
-
-    val = 0.0
+    val: float | None = None
     n_rounds = 0
+    enforced_cuts = 0
     for r_i in range(max_rounds):
         n_rounds = r_i + 1
+        enforced_cuts = len(cuts_by_mask)
         psd_blocks: list[tuple[int, sp.csc_matrix]] = (
-            [(66, cache.s_m2)] + list(cache.s_simplex) + [(11, cm) for cm in cut_mats]
+            [(66, cache.s_m2)]
+            + list(cache.s_simplex)
+            + [(11, item[2]) for item in cuts_by_mask.values()]
         )
         obj_v, y_sol, _ = solve_moment_sdp(q_obj, psd_blocks, eq_a=eq_a, eq_b=eq_b)
         val = -obj_v if sense == "max" else obj_v
         m_hat = np.clip(cache.a_ym @ y_sol, 0.0, 1.0)
-        # Separate against relaxed observational distribution (p_vec + sample_tol per cell)
-        p_relax = p_vec + sample_tol
-        viol, rhs_v, h_v, w_set = _separate_universal_hall(m_hat, cache.e_obs, p_relax)
-        # Recompute tight rhs with exact min(|W|, 12-|W|) slack
-        tight_rhs = (
-            float(sum(p_vec[v] for v in w_set))
-            + _hall_subset_slack_coeff(len(w_set), 12) * sample_tol
-        )
-        tight_viol = float(np.dot(h_v, m_hat)) - tight_rhs
-        if tight_viol < 1e-4 or h_v.tobytes() in seen:
+        viol, rhs_v, h_v = cache.separate_exact(m_hat, p_vec, sample_tol)
+        if viol < 1e-4 or not upsert_cut(rhs_v, h_v):
             break
-        add_cut(tight_rhs, h_v)
-        cut_mats.append(compile_cut(tight_rhs, h_v))
-    return val, n_rounds, len(cuts)
+    if val is None:
+        raise SolverFailedError("3-dose lazy Hall solver completed zero rounds")
+    return val, n_rounds, enforced_cuts
 
 
 def _solve_binary_ctm_pn(
@@ -670,9 +688,11 @@ def _solve_binary_ctm_pn(
     t0 = time.perf_counter()
     cache = _get_pn_epigraph_cache()
     p_vec = table.probs
-    p_x1_y1 = float(p_vec[5] + p_vec[7])  # (x=1, m=0, y=1) + (x=1, m=1, y=1)
-    if query == "pn_cond" and p_x1_y1 <= 1e-12:
-        raise ContractError("Cannot compute conditional PN when P(X=1, Y=1) == 0")
+    p_x1_y1 = float(p_vec[5] + p_vec[7])
+    denom_lo = max(0.0, p_x1_y1 - 2.0 * sample_tol)
+    denom_hi = min(1.0, p_x1_y1 + 2.0 * sample_tol)
+    if query == "pn_cond" and denom_hi <= 1e-12:
+        raise ContractError("Cannot compute conditional PN when admissible P(X=1, Y=1) == 0")
 
     lp_lo, lp_hi = _solve_lp_bounds(cache.a_obs, p_vec, cache.c_pn_32, sample_tol)
 
@@ -705,8 +725,6 @@ def _solve_binary_ctm_pn(
                 ],
                 dtype=np.float64,
             )
-            # Valid upper bound over |P - P_hat| <= sample_tol:
-            # psi^T P <= psi^T P_hat + sample_tol * ||psi||_1
             c0_v = float(psi_vec @ p_vec) + sample_tol * float(np.sum(np.abs(psi_vec)))
             g = poly_add({cache.e0: c0_v}, cache.tau_p, -sgn)
             for u in range(16):
@@ -720,16 +738,17 @@ def _solve_binary_ctm_pn(
         q_obj = np.zeros(cache.n_y, dtype=np.float64)
         q_obj[cache.tau_idx] = -1.0 if sense == "max" else 1.0
 
-        val = 0.0
+        val: float | None = None
         n_rounds = 0
+        enforced_cuts = 0
         for r_i in range(max_rounds):
             n_rounds = r_i + 1
+            enforced_cuts = len(epi_blocks)
             psd_blocks = [(36, cache.s_m2)] + list(cache.s_base) + hall_blocks + epi_blocks
             obj_v, y_sol, _ = solve_moment_sdp(q_obj, psd_blocks, eq_a=eq_a, eq_b=eq_b)
             val = -obj_v if sense == "max" else obj_v
             m_hat = np.clip(cache.a_ym @ y_sol, 0.0, 1.0)
-            # Dual separation LP with optional L1 penalty for sample_tol:
-            # min psi^T P_hat + sample_tol * sum(t_k) + pi^T M_hat  s.t.  -psi[o] - pi[u] <= -sgn*c, -t <= psi <= t
+
             if sample_tol <= 0.0:
                 res_du = linprog(
                     np.concatenate([p_vec, m_hat]),
@@ -738,10 +757,7 @@ def _solve_binary_ctm_pn(
                     bounds=[(0.0, 0.0)] + [(-100.0, 100.0)] * 23,
                     method="highs",
                 )
-                psi_opt = res_du.x[:8] if res_du.success else None
-                du_val = float(res_du.fun) if res_du.success else float("inf")
             else:
-                # Variables: [psi(8), pi(16), t(8)]
                 a_du_ext = np.zeros((32 + 16, 32), dtype=np.float64)
                 a_du_ext[:32, :24] = cache.a_du
                 for k in range(8):
@@ -755,25 +771,47 @@ def _solve_binary_ctm_pn(
                 res_du = linprog(
                     c_du_ext, A_ub=a_du_ext, b_ub=b_du_ext, bounds=bnds, method="highs"
                 )
-                psi_opt = res_du.x[:8] if res_du.success else None
-                du_val = float(res_du.fun) if res_du.success else float("inf")
 
-            if psi_opt is None or (sgn * val - du_val) < 1e-4:
+            if not res_du.success:
+                raise SolverFailedError(
+                    f"Min-Cost Flow separation LP failed (status={res_du.status}): {res_du.message}"
+                )
+            du_val = float(res_du.fun)
+            if (sgn * val - du_val) < 1e-4:
                 break
-            add_epi_cut(psi_opt)
-        return val, n_rounds, len(epi_blocks)
+            add_epi_cut(res_du.x[:8])
+
+        if val is None:
+            raise SolverFailedError("Epigraph Hall solver completed zero rounds")
+        return val, n_rounds, enforced_cuts
 
     lo_num, r_lo, c_lo = solve_one("min")
     hi_num, r_hi, c_hi = solve_one("max")
 
+    # Sanity-check numerator bounds against event probability P(X=1, Y=1) <= denom_hi
+    if lo_num > denom_hi + 1e-5 or hi_num < -1e-5 or lo_num > hi_num + 1e-5:
+        raise SolverFailedError(
+            f"Numerically inconsistent PN numerator bounds [{lo_num:.3e}, {hi_num:.3e}] "
+            f"for admissible P(X=1, Y=1) <= {denom_hi:.3e}"
+        )
+
+    positivity_warning = False
     if query == "pn_cond":
-        # Conservative conditioning when sample_tol == 0 (exact P(X=1, Y=1) denominator)
-        denom_lo = max(1e-12, p_x1_y1 - 2.0 * sample_tol)
-        denom_hi = min(1.0, p_x1_y1 + 2.0 * sample_tol)
-        lo_out = max(0.0, min(1.0, lo_num / denom_hi))
-        hi_out = max(0.0, min(1.0, hi_num / denom_lo))
-        lp_lo_out = max(0.0, min(1.0, lp_lo / denom_hi))
-        lp_hi_out = max(0.0, min(1.0, lp_hi / denom_lo))
+        # Conservative conditioning when denominator scale is tiny relative to solver precision (~1e-6)
+        if denom_hi <= 1e-5:
+            positivity_warning = True
+            lo_out, hi_out = 0.0, 1.0
+            lp_lo_out, lp_hi_out = 0.0, 1.0
+        else:
+            lo_out = max(0.0, min(1.0, max(0.0, lo_num) / denom_hi))
+            lp_lo_out = max(0.0, min(1.0, max(0.0, lp_lo) / denom_hi))
+            if denom_lo <= 1e-5:
+                positivity_warning = True
+                hi_out = 1.0
+                lp_hi_out = 1.0
+            else:
+                hi_out = max(0.0, min(1.0, min(denom_lo, hi_num) / denom_lo))
+                lp_hi_out = max(0.0, min(1.0, min(denom_lo, lp_hi) / denom_lo))
     else:
         lo_out, hi_out, lp_lo_out, lp_hi_out = lo_num, hi_num, lp_lo, lp_hi
 
@@ -789,8 +827,10 @@ def _solve_binary_ctm_pn(
         meta={
             "n_x": 2,
             "rounds": [r_lo, r_hi],
-            "epigraph_cuts": [c_lo, c_hi],
+            "epigraph_cuts_enforced": [c_lo, c_hi],
             "p_x1_y1": p_x1_y1,
+            "denom_interval": [denom_lo, denom_hi],
+            "positivity_warning": positivity_warning,
             "time_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         },
     )
@@ -803,75 +843,144 @@ def falsify_graph(
     sample_tol: float = 0.0,
     tol_compatible: float = 1e-4,
 ) -> FalsificationResult:
-    """Test whether an observational table is mathematically compatible with a non-LP causal graph.
+    """Test Level-2 Hall relaxation compatibility of an observational table with a non-LP graph.
 
-    Solves a single 28x28 Hall-L2 minimum-violation SDP in Clarabel: finds the smallest
-    per-cell L-inf perturbation `delta >= 0` needed to make the table compatible with `graph`.
-    Returns `compatible = (violation <= sample_tol + tol_compatible)`.
+    Directly checks feasibility at `decision_tol = sample_tol + tol_compatible` using a strict
+    three-state Clarabel outcome (`feasible`, `infeasible`, `indeterminate`) before bisecting
+    for the relaxation distance bracket `[violation_lower, violation_upper]`.
     """
     if table.n_x != 2:
         raise ContractError("falsify_graph currently supports binary treatments (n_x=2)")
     if graph not in ("fork", "ctm"):
         raise ContractError(f"Unsupported graph {graph!r}; expected 'fork' or 'ctm'")
-    if sample_tol < 0.0:
+    tol_v = validate_finite_real(sample_tol, "sample_tol")
+    tol_c = validate_finite_real(tol_compatible, "tol_compatible")
+    if tol_v < 0.0:
         raise ContractError(f"sample_tol must be >= 0, got {sample_tol}")
+    if tol_c < 0.0:
+        raise ContractError(f"tol_compatible must be >= 0, got {tol_compatible}")
 
     t0 = time.perf_counter()
     cache = _get_binary_hall_cache(graph)
-    lp_ok = _check_lp_compatible(cache.a_obs, table.probs, sample_tol)
+    lp_ok = _check_lp_compatible(cache.a_obs, table.probs, tol_v)
 
-    # Augment moment vector y4 (len 210) with scalar slack delta (index n_y) >= 0:
-    # For each Hall cut W: (rhs_W * y_0 + c_W * delta) - sum_{u in H} alpha_i beta_j >= 0,
-    # Wait: delta * M_1(y) would be bilinear! Instead we add a scalar linear slack delta >= 0
-    # directly to the top-left (degree 0) entry of the 7x7 localizing matrix L_g(y) + c_W*delta*e0*e0^T >> 0
-    # OR even cleaner: delta * I_7 >> 0? No! Adding c_W*delta to the constant term g_0 shifts
-    # L_g(y) by c_W * delta * M_1(y) which is bilinear ONLY if delta is free inside the SDP!
-    # Therefore: exact 1D bisection on delta in [0, 0.5] using pure feasibility SDPs (or 1st-order
-    # slack check at sample_tol first — 1 single 15ms solve when compatible!).
     eq_a = sp.csc_matrix(([1.0], ([0], [cache.i4[cache.e0]])), shape=(1, cache.n_y))
     eq_b = np.array([1.0], dtype=np.float64)
-    q_zero = np.zeros(cache.n_y, dtype=np.float64)
 
-    def is_feasible_at(delta: float) -> bool:
+    def check_at(delta: float) -> tuple[str, str]:
         cuts = cache.active_hall_cuts(table.probs, delta)
         psd_blocks: list[tuple[int, sp.csc_matrix]] = [(28, cache.s_m2)] + list(cache.s_simplex)
         for rhs_v, _c_w, s_neg in cuts:
             psd_blocks.append((7, rhs_v * cache.s_m1_eye + s_neg))
-        try:
-            solve_moment_sdp(q_zero, psd_blocks, eq_a=eq_a, eq_b=eq_b, allow_almost_solved=True)
-            return True
-        except Exception:
-            return False
+        return check_moment_sdp_feasibility(psd_blocks, eq_a=eq_a, eq_b=eq_b, n_vars=cache.n_y)
 
-    # Fast path: check compatibility at delta = 0 first
-    if is_feasible_at(0.0):
+    n_solves = 0
+    decision_tol = tol_v + tol_c
+
+    # 1. Fast path at delta = 0
+    out0, st0 = check_at(0.0)
+    n_solves += 1
+    if out0 == "feasible":
         return FalsificationResult(
             graph=graph,
+            status="not_falsified",
             compatible=True,
             violation=0.0,
+            violation_lower=0.0,
+            violation_upper=0.0,
             lp_compatible=lp_ok,
-            sample_tol=sample_tol,
-            meta={"n_solves": 1, "time_ms": round((time.perf_counter() - t0) * 1000.0, 2)},
+            sample_tol=tol_v,
+            meta={
+                "n_solves": n_solves,
+                "solver_status": st0,
+                "time_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            },
         )
 
-    # Bisection for exact minimum per-cell L-inf violation delta* in (0, 0.5]
-    lo_d, hi_d = 0.0, 0.5
-    n_solves = 1
-    while (hi_d - lo_d) > 2e-4:
-        mid = 0.5 * (lo_d + hi_d)
+    # 2. Direct test at the decision threshold `sample_tol + tol_compatible` (prevents bisection rounding false rejection!)
+    if decision_tol > 0.0:
+        out_dec, st_dec = check_at(decision_tol)
         n_solves += 1
-        if is_feasible_at(mid):
-            hi_d = mid
-        else:
-            lo_d = mid
-    violation = hi_d
+    else:
+        out_dec, st_dec = out0, st0
+
+    if out_dec == "indeterminate":
+        return FalsificationResult(
+            graph=graph,
+            status="indeterminate",
+            compatible=None,
+            violation=0.0,
+            violation_lower=0.0,
+            violation_upper=1.0,
+            lp_compatible=lp_ok,
+            sample_tol=tol_v,
+            meta={
+                "n_solves": n_solves,
+                "solver_status": st_dec,
+                "time_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            },
+        )
+
+    if out_dec == "feasible":
+        # Compatible within `decision_tol`; return conservative bracket [0, decision_tol]
+        return FalsificationResult(
+            graph=graph,
+            status="not_falsified",
+            compatible=True,
+            violation=0.0,
+            violation_lower=0.0,
+            violation_upper=decision_tol,
+            lp_compatible=lp_ok,
+            sample_tol=tol_v,
+            meta={
+                "n_solves": n_solves,
+                "solver_status": st_dec,
+                "time_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            },
+        )
+
+    # 3. Confirmed primal-infeasible at `decision_tol` -> falsified! Verify upper bracket before bisecting.
+    lo_d = decision_tol
+    hi_d = max(0.5, decision_tol * 2.0)
+    hi_d = min(hi_d, 1.0)
+    out_hi, st_hi = check_at(hi_d)
+    n_solves += 1
+    if out_hi != "feasible" and hi_d < 1.0:
+        hi_d = 1.0
+        out_hi, st_hi = check_at(hi_d)
+        n_solves += 1
+
+    if out_hi == "feasible":
+        for _ in range(16):
+            if (hi_d - lo_d) <= 2e-4:
+                break
+            mid = 0.5 * (lo_d + hi_d)
+            if mid in (lo_d, hi_d):
+                break
+            out_m, _ = check_at(mid)
+            n_solves += 1
+            if out_m == "feasible":
+                hi_d = mid
+            elif out_m == "infeasible":
+                lo_d = mid
+            else:
+                break
+
     return FalsificationResult(
         graph=graph,
-        compatible=bool(violation <= sample_tol + tol_compatible),
-        violation=violation,
+        status="falsified",
+        compatible=False,
+        violation=lo_d,
+        violation_lower=lo_d,
+        violation_upper=hi_d,
         lp_compatible=lp_ok,
-        sample_tol=sample_tol,
-        meta={"n_solves": n_solves, "time_ms": round((time.perf_counter() - t0) * 1000.0, 2)},
+        sample_tol=tol_v,
+        meta={
+            "n_solves": n_solves,
+            "solver_status": st_dec,
+            "upper_bracket_status": st_hi,
+            "time_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        },
     )
 
 

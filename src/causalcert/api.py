@@ -5,7 +5,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, Literal
 
-from .certify import generate_certificate, verify_certificate, verify_certificate_file
+import numpy as np
+
+from .certify import generate_certificate
 from .domain import (
     BoundResult,
     BoundSense,
@@ -15,11 +17,13 @@ from .domain import (
     SensitivityCurve,
     SensitivityModel,
     UncertaintyMode,
+    validate_finite_real,
     validate_gamma,
 )
 from .empirical import solve_empirical_bounds
 from .exceptions import ContractError
 from .sos_clarabel import solve_sos_bounds
+from .verify_cert import verify_certificate, verify_certificate_file
 
 DataInput = SampleData | MomentSummary
 
@@ -64,7 +68,7 @@ def sensitivity_bounds(
 
 def sensitivity_curve(
     data: DataInput,
-    gammas: Sequence[float],
+    gammas: Sequence[float] | np.ndarray,
     *,
     model: SensitivityModel = "rosenbaum",
     uncertainty: UncertaintyMode = "none",
@@ -73,10 +77,16 @@ def sensitivity_curve(
     seed: int = 0,
     deg_lam: int = 4,
 ) -> SensitivityCurve:
-    """Evaluate sensitivity bounds across a sequence of Gamma values."""
-    if not gammas:
+    """Evaluate sensitivity bounds across a sequence (or 1D NumPy array) of Gamma values."""
+    if isinstance(gammas, np.ndarray):
+        if gammas.ndim != 1:
+            raise ContractError(f"gammas array must be 1D, got shape {gammas.shape}")
+        gamma_list = gammas.tolist()
+    else:
+        gamma_list = list(gammas)
+    if len(gamma_list) == 0:
         raise ContractError("gammas must be a non-empty sequence")
-    clean_gammas = [validate_gamma(g) for g in gammas]
+    clean_gammas = [validate_gamma(g) for g in gamma_list]
     results = tuple(
         sensitivity_bounds(
             data,
@@ -90,7 +100,11 @@ def sensitivity_curve(
         )
         for g in clean_gammas
     )
-    return SensitivityCurve(model=model, engine=results[0].engine, results=results)
+    # Prefer the primary non-trivial solver engine name when Gamma=1.0 is included in a moment curve
+    engines = [r.engine for r in results]
+    non_analytic = [e for e in engines if e != "analytic_gamma1"]
+    curve_engine = non_analytic[0] if non_analytic else engines[0]
+    return SensitivityCurve(model=model, engine=curve_engine, results=results)
 
 
 def find_critical_gamma(
@@ -111,14 +125,16 @@ def find_critical_gamma(
 
     - direction='positive': finds smallest Gamma >= 1 where lower bound <= threshold.
     - direction='negative': finds smallest Gamma >= 1 where upper bound >= threshold.
-    When `uncertainty != 'none'` on SampleData, evaluates the conservative CI endpoint (`ci_lower` / `ci_upper`).
+    When `uncertainty != 'none'` on SampleData, evaluates the CI endpoint (`ci_lower` / `ci_upper`).
     """
     if direction not in ("positive", "negative"):
         raise ContractError(f"direction must be 'positive' or 'negative', got {direction!r}")
+    thresh_v = validate_finite_real(threshold, "threshold")
     max_g = validate_gamma(max_gamma)
     if max_g <= 1.0:
         raise ContractError(f"max_gamma must be > 1.0, got {max_gamma}")
-    if tol <= 0.0:
+    tol_v = validate_finite_real(tol, "tol")
+    if tol_v <= 0.0:
         raise ContractError(f"tol must be > 0, got {tol}")
 
     def eval_pt(g: float) -> BoundResult:
@@ -138,14 +154,14 @@ def find_critical_gamma(
             val = (
                 res.ci_lower if (uncertainty != "none" and res.ci_lower is not None) else res.lower
             )
-            return val > threshold
+            return val > thresh_v
         val = res.ci_upper if (uncertainty != "none" and res.ci_upper is not None) else res.upper
-        return val < threshold
+        return val < thresh_v
 
     r1 = eval_pt(1.0)
     if not holds(r1):
         return CriticalGammaResult(
-            threshold=threshold,
+            threshold=thresh_v,
             direction=direction,
             model=model,
             engine=r1.engine,
@@ -155,7 +171,6 @@ def find_critical_gamma(
             max_gamma_searched=max_g,
         )
 
-    # Exponential bracket up to max_g
     lo_g = 1.0
     hi_g = min(2.0, max_g)
     r_hi = eval_pt(hi_g)
@@ -166,7 +181,7 @@ def find_critical_gamma(
 
     if holds(r_hi):
         return CriticalGammaResult(
-            threshold=threshold,
+            threshold=thresh_v,
             direction=direction,
             model=model,
             engine=r_hi.engine,
@@ -176,9 +191,13 @@ def find_critical_gamma(
             max_gamma_searched=max_g,
         )
 
-    # Monotone bisection on [lo_g, hi_g]
-    while (hi_g - lo_g) > tol:
+    # Monotone bisection with stagnation & iteration guard (safe for ultra-tiny tol)
+    for _ in range(200):
+        if (hi_g - lo_g) <= tol_v:
+            break
         mid = 0.5 * (lo_g + hi_g)
+        if mid in (lo_g, hi_g):
+            break
         r_mid = eval_pt(mid)
         if holds(r_mid):
             lo_g = mid
@@ -187,7 +206,7 @@ def find_critical_gamma(
             r_hi = r_mid
 
     return CriticalGammaResult(
-        threshold=threshold,
+        threshold=thresh_v,
         direction=direction,
         model=model,
         engine=r_hi.engine,

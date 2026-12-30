@@ -9,10 +9,46 @@ from typing import Any, Literal
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+from ..domain import validate_finite_real, validate_positive_int
 from ..exceptions import ContractError
 
 GraphKind = Literal["ctm", "fork"]
 CTMQuery = Literal["ate", "y1", "y0", "pn", "pn_cond", "y2", "ate_2_0", "ate_1_0", "ate_2_1"]
+FalsificationStatus = Literal["falsified", "not_falsified", "indeterminate"]
+
+
+def _validate_exact_int_1d(arr: ArrayLike, name: str, *, min_value: int = 0) -> NDArray[np.int64]:
+    """Validate 1D array contains ONLY exact non-boolean integers >= min_value (rejects 1.9, NaN, bool)."""
+    if isinstance(arr, np.ndarray):
+        if arr.ndim != 1:
+            raise ContractError(f"{name} must be 1D, got shape {arr.shape}")
+        items = arr.tolist()
+    else:
+        arr_any: Any = arr
+        try:
+            items = list(arr_any)
+        except TypeError as exc:
+            raise ContractError(f"{name} must be a 1D sequence") from exc
+    if not items:
+        raise ContractError(f"{name} must be non-empty")
+
+    out = np.empty(len(items), dtype=np.int64)
+    for idx, v in enumerate(items):
+        if isinstance(v, (bool, np.bool_)):
+            raise ContractError(f"{name}[{idx}] must be an integer, not bool ({v!r})")
+        if isinstance(v, (int, np.integer)):
+            iv = int(v)
+        elif isinstance(v, (float, np.floating)):
+            fv = float(v)
+            if not math.isfinite(fv) or not fv.is_integer():
+                raise ContractError(f"{name}[{idx}] must be an exact integer, got {v!r}")
+            iv = int(fv)
+        else:
+            raise ContractError(f"{name}[{idx}] must be an integer, got {type(v).__name__} ({v!r})")
+        if iv < min_value:
+            raise ContractError(f"{name}[{idx}] must be >= {min_value}, got {iv}")
+        out[idx] = iv
+    return out
 
 
 @dataclass(frozen=True)
@@ -29,10 +65,13 @@ class DiscreteTable:
     counts: NDArray[np.int64] | None = None
 
     def __post_init__(self) -> None:
-        if self.n_x not in (2, 3):
-            raise ContractError(f"n_x must be 2 or 3, got {self.n_x}")
+        nx = validate_positive_int(self.n_x, "n_x", min_value=2)
+        if nx not in (2, 3):
+            raise ContractError(f"n_x must be 2 or 3, got {nx}")
+        object.__setattr__(self, "n_x", nx)
+
         p = np.asarray(self.probs, dtype=np.float64)
-        expected = 4 * self.n_x
+        expected = 4 * nx
         if p.ndim != 1 or p.size != expected:
             raise ContractError(
                 f"probs must be 1D of length {expected} (4 * n_x), got shape {p.shape}"
@@ -44,10 +83,19 @@ class DiscreteTable:
             raise ContractError(f"probs must sum to 1.0, got {total:.8f}")
         p_clean = np.clip(p, 0.0, 1.0)
         p_clean /= float(np.sum(p_clean))
+        p_clean.setflags(write=False)
         object.__setattr__(self, "probs", p_clean)
 
-        if self.n_samples is not None and self.n_samples <= 0:
-            raise ContractError(f"n_samples must be positive, got {self.n_samples}")
+        if self.n_samples is not None:
+            ns = validate_positive_int(self.n_samples, "n_samples", min_value=1)
+            object.__setattr__(self, "n_samples", ns)
+
+        if self.counts is not None:
+            c_arr = _validate_exact_int_1d(self.counts, "counts", min_value=0)
+            if c_arr.size != expected:
+                raise ContractError(f"counts must have length {expected}, got {c_arr.size}")
+            c_arr.setflags(write=False)
+            object.__setattr__(self, "counts", c_arr)
 
     @property
     def n_cells(self) -> int:
@@ -59,10 +107,11 @@ class DiscreteTable:
             raise ContractError(
                 "hoeffding_radius requires sample size n_samples (construct via from_counts / from_arrays)"
             )
-        if not (0.0 < alpha < 1.0):
+        alpha_v = validate_finite_real(alpha, "alpha")
+        if not (0.0 < alpha_v < 1.0):
             raise ContractError(f"alpha must be in (0, 1), got {alpha}")
         m = self.n_cells
-        return math.sqrt(math.log(2.0 * m / alpha) / (2.0 * self.n_samples))
+        return math.sqrt((math.log(2.0 * m) - math.log(alpha_v)) / (2.0 * self.n_samples))
 
     @classmethod
     def from_probabilities(cls, probs: ArrayLike, *, n_x: int = 2) -> DiscreteTable:
@@ -70,16 +119,15 @@ class DiscreteTable:
 
     @classmethod
     def from_counts(cls, counts: ArrayLike, *, n_x: int = 2) -> DiscreteTable:
-        c = np.asarray(counts, dtype=np.int64)
-        expected = 4 * n_x
-        if c.ndim != 1 or c.size != expected:
-            raise ContractError(f"counts must be 1D of length {expected}, got shape {c.shape}")
-        if np.any(c < 0):
-            raise ContractError("counts must be nonnegative integers")
+        nx = validate_positive_int(n_x, "n_x", min_value=2)
+        c = _validate_exact_int_1d(counts, "counts", min_value=0)
+        expected = 4 * nx
+        if c.size != expected:
+            raise ContractError(f"counts must be 1D of length {expected}, got {c.size}")
         total = int(np.sum(c))
         if total <= 0:
             raise ContractError("counts must have strictly positive total")
-        return cls(probs=c.astype(np.float64) / total, n_x=n_x, n_samples=total, counts=c.copy())
+        return cls(probs=c.astype(np.float64) / total, n_x=nx, n_samples=total, counts=c)
 
     @classmethod
     def from_arrays(
@@ -90,22 +138,19 @@ class DiscreteTable:
         *,
         n_x: int | None = None,
     ) -> DiscreteTable:
-        xa = np.asarray(x, dtype=np.int64)
-        ma = np.asarray(m, dtype=np.int64)
-        ya = np.asarray(y, dtype=np.int64)
-        if xa.ndim != 1 or ma.ndim != 1 or ya.ndim != 1:
-            raise ContractError("x, m, y must all be 1D arrays")
-        if not (xa.size == ma.size == ya.size) or xa.size == 0:
-            raise ContractError("x, m, y must be non-empty arrays of equal length")
-        if not set(np.unique(ma).tolist()).issubset({0, 1}):
+        xa = _validate_exact_int_1d(x, "x", min_value=0)
+        ma = _validate_exact_int_1d(m, "m", min_value=0)
+        ya = _validate_exact_int_1d(y, "y", min_value=0)
+        if not (xa.size == ma.size == ya.size):
+            raise ContractError("x, m, y must be arrays of equal length")
+        if int(np.max(ma)) > 1:
             raise ContractError("mediator m must be binary {0, 1}")
-        if not set(np.unique(ya).tolist()).issubset({0, 1}):
+        if int(np.max(ya)) > 1:
             raise ContractError("outcome y must be binary {0, 1}")
         max_x = int(np.max(xa))
-        min_x = int(np.min(xa))
-        if min_x < 0:
-            raise ContractError("treatment x values must be >= 0")
-        inferred_nx = max(2, max_x + 1) if n_x is None else n_x
+        inferred_nx = (
+            max(2, max_x + 1) if n_x is None else validate_positive_int(n_x, "n_x", min_value=2)
+        )
         if inferred_nx not in (2, 3) or max_x >= inferred_nx:
             raise ContractError(
                 f"treatment x values must lie in 0..{inferred_nx - 1} (n_x in {{2, 3}})"
@@ -163,7 +208,7 @@ class GraphBoundResult:
     def lp_width_reduction_pct(self) -> float:
         if self.lp_width <= 1e-12:
             return 0.0
-        return max(0.0, 100.0 * (self.lp_width - self.width) / self.lp_width)
+        return 100.0 * (self.lp_width - self.width) / self.lp_width
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -184,11 +229,22 @@ class GraphBoundResult:
 
 @dataclass(frozen=True)
 class FalsificationResult:
-    """Result of testing whether an observational table is compatible with a non-LP causal graph."""
+    """Result of testing a Level-2 Hall relaxation for compatibility with a non-LP causal graph.
+
+    - `status == "falsified"` (`compatible == False`): Hall-L2 relaxation is primal-infeasible at
+      `sample_tol + tol_compatible`, with proven infeasible bracket lower bound `violation_lower`.
+    - `status == "not_falsified"` (`compatible == True`): Hall-L2 relaxation is feasible at
+      `sample_tol + tol_compatible` (necessary condition; does not construct an explicit SCM witness).
+    - `status == "indeterminate"` (`compatible is None`): solver failed or returned reduced accuracy;
+      incompatibility is NOT claimed.
+    """
 
     graph: GraphKind
-    compatible: bool
+    status: FalsificationStatus
+    compatible: bool | None
     violation: float
+    violation_lower: float
+    violation_upper: float
     lp_compatible: bool
     sample_tol: float = 0.0
     meta: dict[str, Any] = field(default_factory=dict)
@@ -196,8 +252,11 @@ class FalsificationResult:
     def to_dict(self) -> dict[str, Any]:
         return {
             "graph": self.graph,
+            "status": self.status,
             "compatible": self.compatible,
             "violation": self.violation,
+            "violation_lower": self.violation_lower,
+            "violation_upper": self.violation_upper,
             "lp_compatible": self.lp_compatible,
             "sample_tol": self.sample_tol,
             "meta": self.meta,

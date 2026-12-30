@@ -21,7 +21,14 @@ import numpy as np
 import scipy.sparse as sp
 from numpy.typing import NDArray
 
-from .domain import BoundResult, BoundSense, MomentSummary, SensitivityModel, validate_gamma
+from .domain import (
+    BoundResult,
+    BoundSense,
+    MomentSummary,
+    SensitivityModel,
+    validate_gamma,
+    validate_positive_int,
+)
 from .exceptions import ContractError, SolverFailedError
 
 # clarabel is a PyO3 Rust extension without shipped .pyi stubs.
@@ -712,6 +719,9 @@ def solve_sos_bounds(
 ) -> BoundResult:
     """Solve certified moment sensitivity bounds for MomentSummary via native Clarabel SOS."""
     g_val = validate_gamma(gamma)
+    if model not in ("rosenbaum", "msm"):
+        raise ContractError(f"Unsupported model {model!r}; expected 'rosenbaum' or 'msm'")
+    deg_lam_i = validate_positive_int(deg_lam, "deg_lam", min_value=1)
     mb = summary.manski_bounds
     span = summary.span
 
@@ -730,7 +740,7 @@ def solve_sos_bounds(
         )
 
     if model == "rosenbaum":
-        tpl = get_rosenbaum_template(summary.degree, deg_lam, summary.is_dro)
+        tpl = get_rosenbaum_template(summary.degree, deg_lam_i, summary.is_dro)
         m0_in = summary.m0_cheb_lo if summary.is_dro else summary.m0_cheb
         m1_in = summary.m1_cheb_lo if summary.is_dro else summary.m1_cheb
         assert m0_in is not None and m1_in is not None
@@ -757,7 +767,7 @@ def solve_sos_bounds(
         engine_name = "putinar_lukacs_sos_dro" if summary.is_dro else "putinar_lukacs_sos"
         meta = {
             "degree": summary.degree,
-            "deg_lam": deg_lam,
+            "deg_lam": deg_lam_i,
             "moment_dro": summary.is_dro,
             "build_ms": round((sol_lo.build_sec + sol_hi.build_sec) * 1000.0, 2),
             "solve_ms": round((sol_lo.solve_sec + sol_hi.solve_sec) * 1000.0, 2),
