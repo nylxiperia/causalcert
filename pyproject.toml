@@ -10,7 +10,21 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [
-    { name = "Nylxi" },
+    { name = "Yifan Zhang" },
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Scientific/Engineering :: Mathematics",
+    "Typing :: Typed",
 ]
 keywords = [
     "causal-inference",
@@ -20,6 +34,7 @@ keywords = [
     "partial-identification",
     "sum-of-squares",
     "semidefinite-programming",
+    "causal-falsification",
 ]
 dependencies = [
     "numpy>=1.26",
@@ -39,6 +54,7 @@ dev = [
 Homepage = "https://github.com/nylxiperia/causalcert"
 Repository = "https://github.com/nylxiperia/causalcert"
 Issues = "https://github.com/nylxiperia/causalcert/issues"
+Paper = "https://doi.org/10.5281/zenodo.25758844"
 
 [project.scripts]
 causalcert = "causalcert.cli:main"

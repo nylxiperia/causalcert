@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: uv sync --extra dev --extra plot --extra pandas --python ${{ matrix.python-version }}
+
+      - name: Lint with ruff
+        if: matrix.python-version == '3.12'
+        run: uv run --python ${{ matrix.python-version }} ruff check src tests
+
+      - name: Run test suite
+        run: uv run --python ${{ matrix.python-version }} pytest -q
+
+      - name: Build distribution and verify pure-stdlib certificate check
+        if: matrix.python-version == '3.12'
+        run: |
+          uv build
+          uv run --python ${{ matrix.python-version }} python -c "import json; from causalcert import MomentSummary, certify_bound; s = MomentSummary.from_mean_std(n0=600, n1=400, mean0=0.3, std0=0.18, mean1=0.58, std1=0.20, bounds=(0.0, 1.0)); open('ci_cert.json', 'w').write(json.dumps(certify_bound(s, gamma=3.0, sense='min')))"
+          uv run --isolated --no-project --with dist/*.whl python -O -m causalcert.verify_cert ci_cert.json
+          rm -f ci_cert.json
