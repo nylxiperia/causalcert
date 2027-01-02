@@ -4,7 +4,7 @@
 [![CI](https://github.com/nylxiperia/causalcert/actions/workflows/ci.yml/badge.svg)](https://github.com/nylxiperia/causalcert/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/causalcert.svg)](https://pypi.org/project/causalcert/)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://pypi.org/project/causalcert/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://github.com/nylxiperia/causalcert/blob/main/LICENSE)
 
 **Certified causal sensitivity bounds, non-LP partial identification, and causal graph falsification in Python** — built on a 100% open-source solver stack (`numpy` + native `clarabel` + `scipy`, zero `cvxpy`, zero commercial licenses).
 
@@ -169,4 +169,4 @@ The Zenodo archive also includes the complete Lean 4 formalization (`v4.37.1` + 
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+MIT License — see [LICENSE](https://github.com/nylxiperia/causalcert/blob/main/LICENSE).
